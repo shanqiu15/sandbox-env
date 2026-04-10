@@ -1,0 +1,101 @@
+"""Tier 3 Docker backend — hardened container isolation."""
+
+import os
+import shutil
+import subprocess
+
+from code_execution_tool.models import DockerStatus, SandboxPolicy
+
+DOCKER_SEARCH_PATHS: list[str] = [
+    "/usr/local/bin/docker",
+    "/opt/homebrew/bin/docker",
+    "/Applications/Docker.app/Contents/Resources/bin/docker",
+]
+
+
+def check_docker() -> DockerStatus:
+    """Check Docker CLI and daemon availability.
+
+    Returns DockerStatus with:
+      available: bool
+      path: str | None
+      version: str | None
+      error: str | None
+    """
+    # Check CLI
+    path = shutil.which("docker")
+    if not path:
+        for candidate in DOCKER_SEARCH_PATHS:
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                path = candidate
+                break
+    if not path:
+        return DockerStatus(available=False, error="docker not found")
+
+    # Check daemon
+    try:
+        result = subprocess.run(
+            [path, "version", "--format", "{{.Server.Version}}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode != 0:
+            return DockerStatus(available=False, path=path,
+                                error="Docker daemon not running")
+        return DockerStatus(available=True, path=path, version=result.stdout.strip())
+    except subprocess.TimeoutExpired:
+        return DockerStatus(available=False, path=path,
+                            error="Docker daemon not responding")
+
+
+def build_docker_command(
+    command: list[str],
+    policy: SandboxPolicy,
+    workspace: str,
+    docker_path: str,
+) -> list[str]:
+    """Assemble the full docker run command."""
+    args = [docker_path, "run", "--rm"]
+
+    # Security hardening
+    args.extend([
+        "--cap-drop", "ALL",
+        "--cap-add", "DAC_OVERRIDE",
+        "--cap-add", "CHOWN",
+        "--cap-add", "FOWNER",
+        "--security-opt", "no-new-privileges",
+        "--pids-limit", "256",
+    ])
+
+    # Resource limits
+    args.extend(["--memory", policy.docker_memory])
+    args.extend(["--cpus", str(policy.docker_cpus)])
+
+    # Temp filesystems
+    args.extend(["--tmpfs", "/tmp:rw,nosuid,size=512m"])
+    args.extend(["--tmpfs", "/var/tmp:rw,noexec,nosuid,size=256m"])
+
+    # Network
+    if not policy.allow_network:
+        args.append("--network=none")
+
+    # Workspace bind mount
+    args.extend(["-v", f"{os.path.realpath(workspace)}:/workspace:rw"])
+    args.extend(["-w", "/workspace"])
+
+    # Additional writable paths
+    for path in policy.write_paths:
+        resolved = os.path.realpath(path)
+        args.extend(["-v", f"{resolved}:{resolved}:rw"])
+
+    # Additional readable paths
+    for path in policy.read_paths:
+        resolved = os.path.realpath(path)
+        args.extend(["-v", f"{resolved}:{resolved}:ro"])
+
+    # Image
+    args.append(policy.docker_image)
+
+    # Command
+    args.extend(command)
+
+    return args

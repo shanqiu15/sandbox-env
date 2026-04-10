@@ -1,0 +1,251 @@
+"""Service layer for sandboxed code execution."""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from code_execution_tool.errors import SandboxError
+from code_execution_tool.models import (
+    BwrapStatus,
+    DockerStatus,
+    SandboxAvailability,
+    SandboxPolicy,
+    SandboxResult,
+    SandboxTier,
+    SandboxType,
+)
+from code_execution_tool.path_security import resolve_policy_paths, validate_write_path
+from code_execution_tool.tier2_seatbelt import (
+    SEATBELT_EXECUTABLE,
+    build_seatbelt_command,
+    build_seatbelt_policy,
+)
+from code_execution_tool.tier2_bwrap import check_bwrap, build_bwrap_command
+from code_execution_tool.tier3_docker import check_docker, build_docker_command
+
+
+def _truncate(text: str, max_bytes: int) -> tuple[str, bool]:
+    """Truncate text to max_bytes with a tail indicator.
+
+    Keeps the first 80% and last 15% of allowed bytes with a
+    "[...truncated N chars...]" marker in between. This preserves
+    both the start (often imports/setup) and end (often the error)
+    of long output.
+
+    Returns:
+        (truncated_text, was_truncated)
+    """
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text, False
+
+    head_bytes = int(max_bytes * 0.8)
+    tail_bytes = int(max_bytes * 0.15)
+    # Reserve 5% for the marker
+    total = len(text)
+    head = text[:head_bytes]
+    tail = text[-tail_bytes:] if tail_bytes > 0 else ""
+    marker = f"\n[...truncated {total - head_bytes - tail_bytes} chars...]\n"
+    return head + marker + tail, True
+
+
+def select_sandbox(
+    requested: SandboxTier,
+    workspace: str,
+) -> tuple[SandboxTier, SandboxType]:
+    """Select the best available sandbox, falling back gracefully.
+
+    Falls back from docker -> os -> process with stderr warnings on downgrade.
+    """
+    if requested == SandboxTier.DOCKER:
+        docker_status = check_docker()
+        if docker_status.available:
+            return SandboxTier.DOCKER, SandboxType.DOCKER
+        print(
+            f"Warning: Docker unavailable ({docker_status.error}), "
+            "falling back to OS sandbox",
+            file=sys.stderr,
+        )
+        requested = SandboxTier.OS
+
+    if requested == SandboxTier.OS:
+        if sys.platform == "darwin":
+            if os.path.isfile(SEATBELT_EXECUTABLE):
+                return SandboxTier.OS, SandboxType.SEATBELT
+            print(
+                "Warning: Seatbelt unavailable, falling back to process sandbox",
+                file=sys.stderr,
+            )
+        elif sys.platform == "linux":
+            bwrap_status = check_bwrap()
+            if bwrap_status.available:
+                return SandboxTier.OS, SandboxType.BWRAP
+            print(
+                f"Warning: Bubblewrap unavailable ({bwrap_status.error}), "
+                "falling back to process sandbox",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Warning: No OS sandbox for platform {sys.platform}, "
+                "falling back to process sandbox",
+                file=sys.stderr,
+            )
+
+    return SandboxTier.PROCESS, SandboxType.PROCESS
+
+
+def execute_sandboxed(
+    command: list[str],
+    policy: SandboxPolicy,
+    workspace: str,
+) -> SandboxResult:
+    """Execute a command inside a sandbox.
+
+    This is the single entry point for all sandboxed execution.
+    """
+    # Validate workspace
+    workspace = os.path.realpath(workspace)
+    if not os.path.isdir(workspace):
+        raise SandboxError(
+            code="WORKSPACE_NOT_FOUND",
+            message=f"Workspace directory does not exist: {workspace}",
+        )
+
+    # Resolve and validate paths
+    policy = resolve_policy_paths(policy, workspace)
+
+    for path in policy.write_paths:
+        error = validate_write_path(path)
+        if error:
+            raise SandboxError(code="PATH_DENIED", message=error)
+
+    # Select sandbox
+    effective_tier, sandbox_type = select_sandbox(policy.tier, workspace)
+
+    # Create temp directory
+    tmpdir = tempfile.mkdtemp(prefix="sandbox-")
+
+    try:
+        # Build wrapped command
+        if sandbox_type == SandboxType.SEATBELT:
+            policy_str, params = build_seatbelt_policy(policy, workspace, tmpdir)
+            wrapped_cmd = build_seatbelt_command(command, policy_str, params)
+        elif sandbox_type == SandboxType.BWRAP:
+            bwrap_status = check_bwrap()
+            wrapped_cmd = build_bwrap_command(
+                command, policy, workspace, tmpdir,
+                bwrap_path=bwrap_status.path,
+                supports_unshare_net=bwrap_status.supports_unshare_net,
+            )
+        elif sandbox_type == SandboxType.DOCKER:
+            docker_status = check_docker()
+            wrapped_cmd = build_docker_command(
+                command, policy, workspace,
+                docker_path=docker_status.path,
+            )
+        else:
+            wrapped_cmd = command
+
+        # Execute with Tier 1 limits
+        timed_out = False
+        stdout = ""
+        stderr = ""
+        exit_code = 0
+
+        try:
+            result = subprocess.run(
+                wrapped_cmd,
+                capture_output=True,
+                text=True,
+                timeout=policy.timeout,
+                cwd=workspace,
+            )
+            stdout = result.stdout
+            stderr = result.stderr
+            exit_code = result.returncode
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            raw_stdout = exc.stdout or ""
+            raw_stderr = exc.stderr or ""
+            stdout = raw_stdout if isinstance(raw_stdout, str) else raw_stdout.decode("utf-8", errors="replace")
+            stderr = raw_stderr if isinstance(raw_stderr, str) else raw_stderr.decode("utf-8", errors="replace")
+            exit_code = -1
+
+        # Truncate output
+        stdout, stdout_truncated = _truncate(stdout, policy.max_output_bytes)
+        stderr, stderr_truncated = _truncate(stderr, policy.max_output_bytes)
+        truncated = stdout_truncated or stderr_truncated
+
+        return SandboxResult(
+            success=(exit_code == 0 and not timed_out),
+            stdout=stdout,
+            stderr=stderr,
+            exit_code=exit_code,
+            timed_out=timed_out,
+            truncated=truncated,
+            sandbox_type=sandbox_type,
+        )
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def check_availability() -> SandboxAvailability:
+    """Probe the system for available sandbox backends."""
+    platform = sys.platform
+    available_tiers = [SandboxTier.PROCESS]
+    sandbox_types: dict[str, bool] = {"process": True}
+    details: dict[str, str] = {}
+
+    # Seatbelt (macOS)
+    if platform == "darwin":
+        seatbelt_available = os.path.isfile(SEATBELT_EXECUTABLE)
+        sandbox_types["seatbelt"] = seatbelt_available
+        if seatbelt_available:
+            available_tiers.append(SandboxTier.OS)
+            details["seatbelt"] = f"available at {SEATBELT_EXECUTABLE}"
+        else:
+            details["seatbelt"] = "sandbox-exec not found"
+    else:
+        sandbox_types["seatbelt"] = False
+        details["seatbelt"] = "not macOS"
+
+    # Bubblewrap (Linux)
+    if platform == "linux":
+        bwrap_status = check_bwrap()
+        sandbox_types["bwrap"] = bwrap_status.available
+        if bwrap_status.available:
+            if SandboxTier.OS not in available_tiers:
+                available_tiers.append(SandboxTier.OS)
+            details["bwrap"] = f"available at {bwrap_status.path}"
+        else:
+            details["bwrap"] = bwrap_status.error or "unavailable"
+    else:
+        sandbox_types["bwrap"] = False
+        details["bwrap"] = "not Linux"
+
+    # Docker
+    docker_status = check_docker()
+    sandbox_types["docker"] = docker_status.available
+    if docker_status.available:
+        available_tiers.append(SandboxTier.DOCKER)
+        details["docker"] = f"v{docker_status.version}"
+    else:
+        details["docker"] = docker_status.error or "unavailable"
+
+    # Determine default tier (highest available)
+    if SandboxTier.DOCKER in available_tiers:
+        default_tier = SandboxTier.DOCKER
+    elif SandboxTier.OS in available_tiers:
+        default_tier = SandboxTier.OS
+    else:
+        default_tier = SandboxTier.PROCESS
+
+    return SandboxAvailability(
+        platform=platform,
+        available_tiers=available_tiers,
+        default_tier=default_tier,
+        sandbox_types=sandbox_types,
+        details=details,
+    )
