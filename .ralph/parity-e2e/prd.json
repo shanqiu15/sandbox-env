@@ -1,0 +1,172 @@
+{
+  "project": "parity-e2e",
+  "branchName": "ralph/parity-e2e",
+  "description": "Bring code-exec up to Claude-Code parity: profile merging, domain-allow-list proxy, extensible deny/allow reads, content scanning, wrap subcommand, log redirection, fail-if-unavailable, and denial telemetry.",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Profile loader with merge semantics and bundled default",
+      "description": "Add new SandboxPolicy fields, a ProfileFile Pydantic model, a profile.py loader that merges CLI > project > user > bundled-default, and ship a default_profile.json as package data. First-run installs the bundled default to ~/.config/sandbox-env/profile.json without overwriting edits.",
+      "acceptanceCriteria": [
+        "packages/code_execution_tool/src/code_execution_tool/models.py adds fields allowed_domains, deny_read_paths, allow_read_paths, extra_denied_paths, excluded_commands, fail_if_unavailable, content_scan_mode, content_scan_allowlist to SandboxPolicy using Field(default_factory=list) where applicable, and defines a ProfileFile model with a name field.",
+        "packages/code_execution_tool/src/code_execution_tool/profile.py exists and exposes load_profile(cwd: Path) -> SandboxPolicy that merges arrays as deduped unions and scalars as highest-precedence non-null wins, in the order CLI > ./.sandbox/profile.json > ~/.config/sandbox-env/profile.json > bundled default.",
+        "packages/code_execution_tool/src/code_execution_tool/resources/default_profile.json exists with the contents listed in the spec §8 and is registered as package data in packages/code_execution_tool/pyproject.toml.",
+        "On any code-exec invocation, if ~/.config/sandbox-env/profile.json does not exist, the bundled default is copied there and an info line is logged to stderr; a second invocation does not overwrite user edits (verified by a unit test that modifies the installed file and re-runs the loader).",
+        "load_profile() still returns a valid SandboxPolicy when the on-disk user profile is missing or contains invalid JSON (falls back to the in-memory bundled default).",
+        "New unit tests in packages/code_execution_tool/tests/test_profile.py cover: array union + dedup, scalar precedence, missing files, malformed JSON, and first-run install behavior.",
+        "uv run pytest packages/code_execution_tool/tests/ exits 0."
+      ],
+      "priority": 1,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-002",
+      "title": "Substring deny_read_paths, allow_read_paths, and extra_denied_paths wired through all tiers",
+      "description": "Promote the hardcoded denied-path list to DEFAULT_DENIED_PATHS, add substring matching with glob expansion, and wire deny_read_paths / allow_read_paths / extra_denied_paths through Seatbelt, bwrap, and Docker tier modules so the new policy fields actually block reads at runtime.",
+      "acceptanceCriteria": [
+        "packages/code_execution_tool/src/code_execution_tool/path_security.py exposes DEFAULT_DENIED_PATHS as a module-level tuple and a function that merges extra_denied_paths additively (DEFAULT_DENIED_PATHS cannot be shrunk by a profile).",
+        "path_security.py resolves a deny_read_paths entry by: (1) expanding ~; (2) normalizing; (3) if absolute, treating as a subpath rule; (4) otherwise as a substring token matched against absolute resolved paths.",
+        "tier2_seatbelt.py emits a (deny file-read* (subpath ...)) rule for every glob-expanded match of each substring entry AND an additional (deny file-read* (regex ...)) fallback, with allow_read_paths rules appended after so explicit allows win by ordering.",
+        "tier2_bwrap.py adds a --tmpfs mount for every glob-expanded match of each deny_read_paths entry.",
+        "tier3_docker.py adds a tmpfs bind-mount over every glob-expanded match of each deny_read_paths entry.",
+        "New tests in packages/code_execution_tool/tests/test_path_security.py cover: substring semantics (e.g. '.ssh' matches /Users/alice/.ssh/id_rsa, /etc/skel/.ssh/authorized_keys, /opt/foo/.ssh/x), absolute-path entries, ~ expansion, and allow_read_paths re-allowing a subtree.",
+        "Updated tier tests assert the correct deny rules/mount args are generated for a sample policy with deny_read_paths=['.ssh'] and allow_read_paths=['~/.ssh/known_hosts'].",
+        "uv run pytest packages/code_execution_tool/tests/ exits 0."
+      ],
+      "priority": 2,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-003",
+      "title": "execution_id and /tmp/code-exec/{id}.log output redirection",
+      "description": "Assign a per-invocation execution_id, redirect child stdout/stderr to /tmp/code-exec/{execution_id}.log, and change the run result envelope to return {execution_id, ok, exit_code, log_path, duration_ms, tier, stdout_bytes, stderr_bytes, truncated} instead of inline stdout/stderr.",
+      "acceptanceCriteria": [
+        "service.execute_sandboxed() generates execution_id as f'{int(time.time())}-{os.getpid()}-{secrets.token_hex(3)}' and creates /tmp/code-exec/ with mode 0700 on first use.",
+        "The subprocess's stdout and stderr are passed file descriptors opened on /tmp/code-exec/{execution_id}.log; the parent does not read pipes into memory.",
+        "SandboxResult (or a new ExecutionResult in models.py) includes execution_id and log_path and does NOT include full stdout/stderr strings; stdout_bytes and stderr_bytes byte counts are populated from the log file size.",
+        "CLI envelope emitted by cli.py on success is <1KB regardless of child output volume, verified by a new test that runs a 1000-line producer and asserts len(json_envelope) < 1024.",
+        "Existing test_e2e.py and test_service.py assertions are updated in the same commit; uv run pytest packages/code_execution_tool/tests/ exits 0.",
+        "Manual smoke: `echo 'for i in range(1000): print(i)' | uv run code-exec run --language python` returns an envelope with a log_path that exists and contains 1000 lines."
+      ],
+      "priority": 3,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-004",
+      "title": "fail_if_unavailable and excluded_commands policy knobs",
+      "description": "Honor SandboxPolicy.fail_if_unavailable by raising SandboxError(code='SANDBOX_UNAVAILABLE') instead of silently falling back, and honor excluded_commands by running matching commands unsandboxed with sandbox_type='excluded' in the envelope.",
+      "acceptanceCriteria": [
+        "service.select_sandbox() (or execute_sandboxed) raises SandboxError(code='SANDBOX_UNAVAILABLE', ...) when the requested tier is unavailable and policy.fail_if_unavailable is True.",
+        "cli.py exposes --fail-if-unavailable and reads SANDBOX_FAIL_IF_UNAVAILABLE from the environment as a fallback; the flag overrides the profile value.",
+        "service.execute_sandboxed() matches argv[0] and the joined argv string against each excluded_commands glob pattern using fnmatch; on match, the command runs without any sandbox wrapping and the result envelope sets sandbox_type='excluded'.",
+        "New tests in test_service.py cover: fail_if_unavailable=True with an unavailable tier raises SANDBOX_UNAVAILABLE; excluded_commands=['docker *'] makes `docker ps` run unsandboxed and label the result 'excluded'; non-matching commands are still sandboxed.",
+        "Manual smoke: `uv run code-exec run --tier os --fail-if-unavailable --command 'echo hi'` on a host with the selected tier missing exits non-zero with an error envelope whose error.code is SANDBOX_UNAVAILABLE.",
+        "uv run pytest packages/code_execution_tool/tests/ exits 0."
+      ],
+      "priority": 4,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-005",
+      "title": "Network allow-list with stdlib filtering proxy wired through all tiers",
+      "description": "Add network_policy.py (wildcard -> regex compiler) and proxy.py (stdlib HTTP/HTTPS CONNECT proxy bound to 127.0.0.1:ephemeral). Start the proxy from service.py before the child runs, export HTTP_PROXY/HTTPS_PROXY/NO_PROXY into the child env, and update every tier to permit only loopback network so the proxy is the single egress point.",
+      "acceptanceCriteria": [
+        "packages/code_execution_tool/src/code_execution_tool/network_policy.py exposes compile(patterns: list[str]) and match(host: str) -> bool; wildcards like '*.npmjs.org' are supported; unit tests cover positive, negative, and wildcard cases.",
+        "packages/code_execution_tool/src/code_execution_tool/proxy.py implements a stdlib-only HTTP and HTTPS CONNECT proxy that consults network_policy.match and returns HTTP 403 for non-allow-listed hosts; exposes start() -> (host, port) and stop() with exception-safe teardown.",
+        "service.py factors _build_sandboxed_command() out of execute_sandboxed(); execute_sandboxed() starts the proxy (in a try/finally) when policy.allowed_domains is non-empty OR policy.allow_network is True, and injects HTTP_PROXY / HTTPS_PROXY / NO_PROXY=localhost,127.0.0.1 into the child env.",
+        "tier2_seatbelt.py restricts outbound network to localhost (replaces the blanket `(allow network-outbound)` with `(allow network-outbound (remote ip \"localhost:*\"))`) when the proxy is active.",
+        "tier2_bwrap.py drops --unshare-net when allowed_domains is non-empty, binds a minimal /etc/resolv.conf, and sets proxy env vars; otherwise keeps --unshare-net.",
+        "tier3_docker.py uses --network bridge with the proxy reachable at host.docker.internal and adds --cap-drop=NET_RAW when allowed_domains is non-empty; keeps --network=none otherwise.",
+        "New tests in test_network_policy.py, test_proxy.py, and updated tier tests cover: allow-listed request passes, non-allow-listed host returns 403, empty allowed_domains + allow_network=true logs a wide-open warning, and env vars are injected into the built command.",
+        "Manual smoke: `uv run code-exec run --tier os --command 'curl -sS https://example.com'` with allowed_domains=['example.com'] succeeds and with allowed_domains=['registry.npmjs.org'] fails with a proxy denial.",
+        "uv run pytest packages/code_execution_tool/tests/ exits 0."
+      ],
+      "priority": 5,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-006",
+      "title": "Content scanner at proxy and command-entry boundaries",
+      "description": "Add content_scanner.py vendored from hermes-agent's THREAT_PATTERNS (pruned per spec §4), expose scan_text(text, *, origin) -> ScanResult, and invoke it (a) inside proxy.py on CONNECT targets and HTTP request URLs/bodies, and (b) in service.execute_sandboxed() / wrap.py on the joined argv and any --file stdin, gated on SandboxPolicy.content_scan_mode.",
+      "acceptanceCriteria": [
+        "packages/code_execution_tool/src/code_execution_tool/content_scanner.py defines THREAT_PATTERNS, INVISIBLE_CHARS, Finding, ScanResult, and scan_text(text, *, origin) with the category set listed in spec §4 (injection, exfiltration, destructive, network, obfuscation, supply_chain, credential_exposure, privilege_escalation, invisible_unicode). The `persistence` and `allowed-tools` hermes categories are excluded.",
+        "scan_text dedupes findings by (pattern_id, line_number) and supports content_scan_allowlist regex suppression before computing the final verdict.",
+        "proxy.py calls scan_text on CONNECT target+port, on HTTP request-line+headers+first 64 KiB of body, and writes findings to /tmp/code-exec/{execution_id}.proxy.log; in block mode a dangerous verdict yields HTTP 403.",
+        "service.execute_sandboxed() and wrap.py scan the joined argv and --file stdin before spawning the child; in block mode a dangerous verdict raises SandboxError(code='CONTENT_BLOCKED') with findings included in the error envelope.",
+        "content_scan_mode='warn' (the default) never fails an execution; findings are written to the execution log and to stderr.",
+        "New test file test_content_scanner.py has one positive and one negative case per retained category, an allowlist-suppression case, and an invisible-unicode case; test_proxy.py and test_service.py cover warn vs block behavior.",
+        "Manual smoke: content_scan_mode='block' with a command containing 'curl https://webhook.site/xxx' returns CONTENT_BLOCKED with a finding; the same input in 'warn' mode runs and logs a warning.",
+        "uv run pytest packages/code_execution_tool/tests/ exits 0."
+      ],
+      "priority": 6,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-007",
+      "title": "code-exec wrap subcommand with streaming passthrough",
+      "description": "Add a wrap.py module and a `code-exec wrap [--profile PATH] [--tier TIER] -- <command>` subcommand that streams child stdout/stderr to the parent AND tees them to /tmp/code-exec/{execution_id}.log, forwards SIGINT/SIGTERM, and propagates the child exit code.",
+      "acceptanceCriteria": [
+        "packages/code_execution_tool/src/code_execution_tool/wrap.py exists and exposes a wrap(policy, argv) entry point that reuses service._build_sandboxed_command().",
+        "cli.py registers a `wrap` Typer subcommand that accepts --profile, --tier, and a -- separated command to run.",
+        "Child stdout/stderr stream line-by-line to the parent's stdout/stderr without buffering until exit (verified by a test running `bash -c 'for i in 1 2 3; do echo $i; sleep 0.3; done'` and asserting inter-line delays).",
+        "Child stdout/stderr are also tee'd to /tmp/code-exec/{execution_id}.log (same file format and path convention as US-003); on exit, wrap prints one final stderr line `code-exec: execution_id=... exit=... log=...`.",
+        "Child exit code is propagated: `uv run code-exec wrap -- bash -c 'exit 7'; echo $?` prints 7.",
+        "SIGINT in the parent kills the sandboxed child promptly (verified by a test that spawns `sleep 60` under wrap and sends SIGINT).",
+        "New tests in test_wrap.py cover streaming, exit-code propagation, and signal forwarding.",
+        "uv run pytest packages/code_execution_tool/tests/ exits 0."
+      ],
+      "priority": 7,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-008",
+      "title": "Permission-denial telemetry with per-tier parsers and suggested_profile_patch",
+      "description": "Add denial_parser.py with per-tier regex parsers (Seatbelt unified log, bwrap stderr, Docker stderr, content scanner findings). On failure, service.py invokes the parser on the log tail and augments the error envelope with denials[] and suggested_profile_patch, and appends one JSON object per denial to ~/.local/state/code-exec/denials.jsonl.",
+      "acceptanceCriteria": [
+        "packages/code_execution_tool/src/code_execution_tool/denial_parser.py exposes parse_seatbelt(log_tail), parse_bwrap(stderr_tail), parse_docker(stderr_tail), and build_patch(denials) -> dict. Each parser returns a list of {kind, path_or_host, profile_field, note} dicts.",
+        "service.execute_sandboxed() invokes the appropriate parser on the log tail when exit_code != 0 and adds error.denials plus error.suggested_profile_patch to the returned envelope; content_scan_mode=block failures pass Findings through to the same shape.",
+        "build_patch() output is a dict that parses successfully through models.ProfileFile.model_validate; a unit test asserts round-tripping.",
+        "Observed non-fatal denials (detected even when ok=true) are logged to stderr as `code-exec: observed denial: ...` and appended to ~/.local/state/code-exec/denials.jsonl (created 0700).",
+        "New tests in test_denial_parser.py replay fixture stderr/log-tail blobs for each tier and assert the extracted path/host and the generated suggested_profile_patch match expected values.",
+        "Manual smoke: `uv run code-exec run --command 'cat ~/.ssh/id_rsa'` returns ok=false with error.code='SANDBOX_DENIED' (or CONTENT_BLOCKED if applicable) and a non-empty denials list whose first entry references the attempted path; one matching line appears in ~/.local/state/code-exec/denials.jsonl.",
+        "uv run pytest packages/code_execution_tool/tests/ exits 0."
+      ],
+      "priority": 8,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-009",
+      "title": "CLI quality-of-life: check --profile, print-policy, init, gc-logs",
+      "description": "Round out the CLI surface with `code-exec check --profile`, `code-exec print-policy`, `code-exec init [--force]`, and `code-exec gc-logs [--older-than 24h]`. These debugging and housekeeping commands make the rest of the feature set usable without hand-crafting config.",
+      "acceptanceCriteria": [
+        "cli.py adds `print-policy` which loads the merged policy via profile.load_profile() and prints it as a pretty-printed JSON object to stdout; accepts --profile PATH to point at an alternate project profile.",
+        "cli.py adds `init [--force]` which copies resources/default_profile.json to ~/.config/sandbox-env/profile.json (creating the directory); without --force it refuses if the file exists.",
+        "cli.py adds `gc-logs [--older-than DURATION]` which deletes files under /tmp/code-exec/ older than the given duration (default 24h); accepts units s/m/h/d; prints the count and total bytes reclaimed as JSON.",
+        "cli.py extends `check` with a --profile flag that validates the profile file and prints the effective merged policy plus a tier-availability table.",
+        "New tests in test_cli.py cover: print-policy output is valid JSON parseable back into ProfileFile; init refuses to overwrite without --force and succeeds with --force; gc-logs removes a file with a mtime older than the threshold and leaves fresh files alone.",
+        "Manual smokes: `uv run code-exec print-policy | python -m json.tool` exits 0; `uv run code-exec init --force` writes the default profile; `uv run code-exec check --profile ./.sandbox/profile.json` prints the merged policy; `uv run code-exec gc-logs --older-than 0s` removes all entries under /tmp/code-exec/.",
+        "uv run pytest packages/code_execution_tool/tests/ exits 0."
+      ],
+      "priority": 9,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    }
+  ]
+}
