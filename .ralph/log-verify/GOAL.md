@@ -1,0 +1,1 @@
+quick log verification test
