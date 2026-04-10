@@ -1,3 +1,10 @@
 
 # ralph-harness runtime state
 .ralph/*/state/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+.pytest_cache/

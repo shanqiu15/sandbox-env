@@ -1,0 +1,191 @@
+{
+  "project": "sandbox",
+  "branchName": "ralph/sandbox",
+  "description": "Build a tiered sandboxed code execution CLI tool (code-exec) with process limits, OS sandbox, and Docker isolation for safe LLM agent code execution.",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Scaffold package structure, data models, and error types",
+      "description": "Create the package layout at packages/code_execution_tool/ with pyproject.toml, src layout, and implement models.py (SandboxTier, SandboxType, SandboxPolicy, SandboxResult, SandboxAvailability, BwrapStatus, DockerStatus) and errors.py (SandboxError). Also create a minimal packages/cli_common/ package providing ToolException base class and JSON output helpers.",
+      "acceptanceCriteria": [
+        "Directory packages/code_execution_tool/src/code_execution_tool/ exists with __init__.py",
+        "packages/code_execution_tool/pyproject.toml exists and declares project name 'code-execution-tool', requires-python >= 3.12, dependencies on cli-common, pydantic>=2.0, typer>=0.9",
+        "packages/cli_common/ exists with a minimal ToolException class and JSON output helper (format_result, format_error)",
+        "models.py defines SandboxTier, SandboxType, SandboxPolicy, SandboxResult, SandboxAvailability, BwrapStatus, DockerStatus as Pydantic models matching the spec",
+        "SandboxPolicy defaults match spec: tier=os, timeout=30, max_output_bytes=50000, allow_network=False, docker_image='python:3.12-slim'",
+        "errors.py defines SandboxError(ToolException) with code, message, details fields",
+        "tests/test_models.py passes: validates SandboxPolicy field constraints (timeout>0, timeout<=600), enum values, default values",
+        "`cd packages/code_execution_tool && python -m pytest tests/test_models.py -v` exits 0"
+      ],
+      "priority": 1,
+      "status": "done",
+      "attempts": 0,
+      "notes": "Foundation story. cli_common can be minimal — just ToolException and two helper functions for JSON output formatting.",
+      "passes": true
+    },
+    {
+      "id": "US-002",
+      "title": "Implement path security module",
+      "description": "Create path_security.py with WRITE_DENIED_PATHS, WRITE_DENIED_PREFIXES, validate_write_path(), and resolve_policy_paths(). This module canonicalizes paths, blocks writes to sensitive locations, and handles symlink resolution.",
+      "acceptanceCriteria": [
+        "path_security.py exists at packages/code_execution_tool/src/code_execution_tool/path_security.py",
+        "WRITE_DENIED_PATHS includes ~/.ssh/authorized_keys, ~/.ssh/id_rsa, ~/.ssh/id_ed25519, ~/.bashrc, ~/.zshrc, /etc/passwd, /etc/shadow, /etc/sudoers",
+        "WRITE_DENIED_PREFIXES includes ~/.ssh/, ~/.gnupg/, ~/.aws/, ~/.kube/, ~/.docker/, /etc/sudoers.d/",
+        "validate_write_path('~/.ssh/id_rsa') returns an error string; validate_write_path('/tmp/safe') returns None",
+        "resolve_policy_paths() expands ~, resolves symlinks via os.path.realpath(), converts relative paths to absolute",
+        "A symlink pointing to ~/.ssh/config is caught by validate_write_path() after resolution",
+        "tests/test_path_security.py passes with `python -m pytest tests/test_path_security.py -v` exit 0"
+      ],
+      "priority": 2,
+      "status": "done",
+      "attempts": 0,
+      "notes": "",
+      "passes": true
+    },
+    {
+      "id": "US-003",
+      "title": "Implement command classification module",
+      "description": "Create command_classify.py with CommandRisk enum, SAFE_EXECUTABLES, SANDBOXED_EXECUTABLES, BLOCKED_PATTERNS, _extract_executable(), and classify_command(). This utility helps agents decide whether to auto-approve commands.",
+      "acceptanceCriteria": [
+        "command_classify.py exists with CommandRisk enum (SAFE, SANDBOXED, DANGEROUS, BLOCKED)",
+        "SAFE_EXECUTABLES contains ls, cat, head, tail, grep, echo, date, pwd, etc. as frozenset",
+        "SANDBOXED_EXECUTABLES contains python, python3, node, pip, npm, git, make, gcc, pytest, etc. as frozenset",
+        "BLOCKED_PATTERNS contains 'sudo', 'rm -rf /', 'mkfs', fork bomb pattern, etc.",
+        "classify_command('ls -la') returns CommandRisk.SAFE",
+        "classify_command('python3 script.py') returns CommandRisk.SANDBOXED",
+        "classify_command('sudo rm -rf /') returns CommandRisk.BLOCKED",
+        "_extract_executable('ENV=val python3 foo.py') returns 'python3'",
+        "_extract_executable('/usr/bin/python3 foo.py') returns 'python3'",
+        "tests/test_command_classify.py passes with `python -m pytest tests/test_command_classify.py -v` exit 0"
+      ],
+      "priority": 3,
+      "status": "done",
+      "attempts": 0,
+      "notes": "",
+      "passes": true
+    },
+    {
+      "id": "US-004",
+      "title": "Implement Tier 1 process execution backend",
+      "description": "Create tier1_process.py with run_process() that executes commands via subprocess.run() with timeout enforcement, output truncation, and process cleanup. Also implement the _truncate() helper in service.py.",
+      "acceptanceCriteria": [
+        "tier1_process.py exists with run_process(command, workspace, timeout, max_output_bytes) -> SandboxResult",
+        "run_process does NOT use shell=True; command is passed as a list",
+        "On timeout: process is killed with SIGKILL, partial output is captured, timed_out=True in result",
+        "Output truncation preserves first 80% and last 15% of allowed bytes with marker in between",
+        "run_process(['python3', '-c', 'print(\"hello\")'], ...) returns success=True, stdout='hello\\n', exit_code=0",
+        "run_process with a 1s timeout on an infinite loop returns timed_out=True, exit_code=-1",
+        "run_process on a script printing 100KB with max_output_bytes=1000 returns truncated=True",
+        "tests/test_tier1.py passes with `python -m pytest tests/test_tier1.py -v` exit 0"
+      ],
+      "priority": 4,
+      "status": "done",
+      "attempts": 0,
+      "notes": "This is the baseline that all other tiers build on.",
+      "passes": true
+    },
+    {
+      "id": "US-005",
+      "title": "Implement Tier 2 macOS Seatbelt backend",
+      "description": "Create tier2_seatbelt.py with the SEATBELT_BASE_POLICY string constant, build_seatbelt_policy(), and build_seatbelt_command(). The policy denies by default, allows read to system paths and home, allows read+write to workspace and tmpdir, and optionally enables network.",
+      "acceptanceCriteria": [
+        "tier2_seatbelt.py exists with SEATBELT_EXECUTABLE='/usr/bin/sandbox-exec'",
+        "SEATBELT_BASE_POLICY string starts with '(version 1)' and contains '(deny default)'",
+        "build_seatbelt_policy() returns (policy_str, param_list) with -D WORKSPACE=, -D TMPDIR=, -D HOME= parameters",
+        "build_seatbelt_policy() with extra write_paths appends WRITABLE_ROOT_N rules and -D params",
+        "build_seatbelt_policy() with allow_network=True appends '(allow network-outbound)' to policy",
+        "build_seatbelt_command() returns ['/usr/bin/sandbox-exec', '-p', policy, *params, '--', *command]",
+        "tests/test_tier2_seatbelt.py: policy generation tests pass on all platforms; execution tests use @pytest.mark.skipif(not sys.platform=='darwin')",
+        "`python -m pytest tests/test_tier2_seatbelt.py -v` exits 0 (execution tests skipped on non-macOS)"
+      ],
+      "priority": 5,
+      "status": "done",
+      "attempts": 0,
+      "notes": "Policy string tests can run anywhere. Actual sandbox-exec tests only on macOS.",
+      "passes": true
+    },
+    {
+      "id": "US-006",
+      "title": "Implement Tier 2 Linux Bubblewrap backend",
+      "description": "Create tier2_bwrap.py with check_bwrap(), build_bwrap_command(). Bwrap uses --ro-bind / / for read-only root, explicit --bind for writable mounts, --unshare-net for network isolation, --die-with-parent, and --new-session.",
+      "acceptanceCriteria": [
+        "tier2_bwrap.py exists with check_bwrap() -> BwrapStatus and build_bwrap_command()",
+        "check_bwrap() returns BwrapStatus(available=False) when bwrap is not found",
+        "check_bwrap() tests namespace support by running bwrap with --unshare-user --unshare-net",
+        "build_bwrap_command() includes '--ro-bind', '/', '/' for read-only root",
+        "build_bwrap_command() includes '--bind', workspace, workspace for writable workspace",
+        "build_bwrap_command() includes '--unshare-net' when allow_network=False and supports_unshare_net=True",
+        "build_bwrap_command() includes '--die-with-parent' and '--new-session'",
+        "tests/test_tier2_bwrap.py: command construction tests pass on all platforms; execution tests use skip_not_linux/skip_no_bwrap markers",
+        "`python -m pytest tests/test_tier2_bwrap.py -v` exits 0 (execution tests skipped appropriately)"
+      ],
+      "priority": 6,
+      "status": "done",
+      "attempts": 0,
+      "notes": "Command assembly tests are pure logic and run anywhere. Actual bwrap execution tests need Linux + bwrap.",
+      "passes": true
+    },
+    {
+      "id": "US-007",
+      "title": "Implement Tier 3 Docker backend",
+      "description": "Create tier3_docker.py with check_docker() and build_docker_command(). Docker uses --rm, --cap-drop ALL, security hardening flags, resource limits, bind mounts, and optional network isolation.",
+      "acceptanceCriteria": [
+        "tier3_docker.py exists with DOCKER_SEARCH_PATHS, check_docker() -> DockerStatus, build_docker_command()",
+        "check_docker() finds docker via shutil.which() then falls back to DOCKER_SEARCH_PATHS",
+        "check_docker() verifies daemon is running via 'docker version --format'",
+        "build_docker_command() includes '--cap-drop ALL', '--cap-add DAC_OVERRIDE', '--cap-add CHOWN', '--cap-add FOWNER'",
+        "build_docker_command() includes '--security-opt no-new-privileges', '--pids-limit 256'",
+        "build_docker_command() includes '--network=none' when allow_network=False",
+        "build_docker_command() mounts workspace to /workspace:rw and sets -w /workspace",
+        "tests/test_tier3_docker.py: command construction tests pass on all platforms; execution tests use skip_no_docker marker",
+        "`python -m pytest tests/test_tier3_docker.py -v` exits 0 (execution tests skipped when Docker unavailable)"
+      ],
+      "priority": 7,
+      "status": "done",
+      "attempts": 0,
+      "notes": "",
+      "passes": true
+    },
+    {
+      "id": "US-008",
+      "title": "Implement service layer with sandbox selection and orchestration",
+      "description": "Create service.py with select_sandbox(), execute_sandboxed(), check_availability(), and _truncate(). This is the single entry point that selects the sandbox backend, validates paths, creates temp dirs, delegates to tier backends, applies Tier 1 limits, and returns SandboxResult.",
+      "acceptanceCriteria": [
+        "service.py exists with select_sandbox(), execute_sandboxed(), check_availability(), _truncate()",
+        "select_sandbox() falls back from docker->os->process with stderr warnings on downgrade",
+        "execute_sandboxed() validates workspace exists, canonicalizes paths, creates temp dir, delegates to correct backend",
+        "execute_sandboxed() applies Tier 1 limits (timeout, output cap) regardless of tier",
+        "check_availability() probes seatbelt (macOS), bwrap (Linux), docker and returns SandboxAvailability",
+        "_truncate() keeps first 80% and last 15% of allowed bytes with '[...truncated N chars...]' marker",
+        "tests/test_service.py passes: tests select_sandbox fallback logic, _truncate behavior, workspace validation, path resolution",
+        "`python -m pytest tests/test_service.py -v` exits 0"
+      ],
+      "priority": 8,
+      "status": "done",
+      "attempts": 0,
+      "notes": "Core orchestration. Most tests can mock the tier backends to test selection and fallback logic.",
+      "passes": true
+    },
+    {
+      "id": "US-009",
+      "title": "Implement CLI interface and E2E integration tests",
+      "description": "Create cli.py with typer commands 'run' and 'check'. The 'run' command supports --file, --command, and stdin input modes. The 'check' command reports sandbox availability. Also add configuration defaults from environment variables. Write E2E tests that exercise the full CLI pipeline.",
+      "acceptanceCriteria": [
+        "cli.py exists with typer app, 'run' and 'check' commands matching the spec's CLI interface",
+        "pyproject.toml [project.scripts] maps 'code-exec' to 'code_execution_tool.cli:app'",
+        "'run' command supports --file, --command, and stdin input modes",
+        "'run' command supports --tier, --timeout, --allow-network, --writable-path, --readable-path, --workspace, --image, --memory, --cpus, --max-output flags",
+        "Output is JSON format: {\"ok\": true, \"result\": {...}} for success, {\"ok\": false, \"error\": {...}} for tool-level errors",
+        "Environment variable defaults are read via _resolve_defaults() matching the spec's configuration table",
+        "tests/test_cli.py passes: tests CLI argument parsing, input modes, JSON output format",
+        "tests/test_e2e.py passes: 'code-exec check' returns valid JSON with platform field; 'code-exec run --command \"echo hi\"' returns stdout='hi\\n'",
+        "`python -m pytest tests/ -v` exits 0 with all platform-appropriate tests passing"
+      ],
+      "priority": 9,
+      "status": "done",
+      "attempts": 0,
+      "notes": "Final story. After this, the full tool is functional end-to-end.",
+      "passes": true
+    }
+  ]
+}
