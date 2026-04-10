@@ -1,0 +1,55 @@
+{
+  "project": "log-verify",
+  "branchName": "ralph/log-verify",
+  "description": "Add a quick end-to-end test verifying that code-exec captures stdout and stderr into its JSON envelope.",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Confirm baseline test suite is green",
+      "description": "Before adding new log verification tests, confirm the existing code_execution_tool suite passes on the current branch so any new failure is attributable to the new work.",
+      "acceptanceCriteria": [
+        "`uv run pytest packages/code_execution_tool/tests/ -q` exits 0",
+        "No tests are newly skipped compared to main branch",
+        "`uv run code-exec check` exits 0 and emits valid JSON with an `ok` field",
+        "Record the baseline pass count in the story notes field"
+      ],
+      "priority": 1,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-002",
+      "title": "Add E2E test for stdout capture",
+      "description": "Add an end-to-end test that runs `code-exec run` against a Python snippet printing a known marker to stdout, and asserts the JSON envelope captures it under the `stdout` field.",
+      "acceptanceCriteria": [
+        "A new test function (e.g. `test_log_verify_stdout`) is added in `packages/code_execution_tool/tests/test_e2e.py`",
+        "The test uses the existing `run_code_exec()` helper and passes `--tier os` so no sandbox backend is required",
+        "The test parses the JSON envelope via `json.loads(result.stdout)` and asserts `ok is True` and `exit_code == 0`",
+        "The test asserts the envelope's `stdout` field contains the literal marker string printed by the child (e.g. `LOG_VERIFY_STDOUT_OK`)",
+        "`uv run pytest packages/code_execution_tool/tests/test_e2e.py -q` exits 0"
+      ],
+      "priority": 2,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-003",
+      "title": "Add E2E test for stderr capture and stream separation",
+      "description": "Extend the log verification coverage with a test that prints distinct markers to both stdout and stderr from the sandboxed child and asserts each marker lands in the correct envelope field, verifying the streams are not merged.",
+      "acceptanceCriteria": [
+        "A new test function (e.g. `test_log_verify_stderr_separation`) is added in `packages/code_execution_tool/tests/test_e2e.py`",
+        "The child snippet writes a unique marker to stdout (e.g. `LOG_VERIFY_STDOUT_OK`) and a different unique marker to stderr (e.g. `LOG_VERIFY_STDERR_OK`)",
+        "The test asserts the stdout marker appears in the envelope's `stdout` field and NOT in `stderr`",
+        "The test asserts the stderr marker appears in the envelope's `stderr` field and NOT in `stdout`",
+        "The test uses `--tier os` and asserts `ok is True` with `exit_code == 0`",
+        "`uv run pytest packages/code_execution_tool/tests/test_e2e.py -q` exits 0 and the full suite `uv run pytest -q` still exits 0"
+      ],
+      "priority": 3,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    }
+  ]
+}
