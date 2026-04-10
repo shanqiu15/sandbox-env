@@ -1,0 +1,73 @@
+{
+  "project": "logtest",
+  "branchName": "ralph/logtest",
+  "description": "Add per-task structured logging to code-exec so every execute_sandboxed() call appends one JSON-lines record describing the task, with tests.",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Add TaskLogRecord model and JSONL writer",
+      "description": "As a code-exec maintainer I want a typed log record model and an append-only JSONL writer, so that per-task log entries can be produced deterministically and tested in isolation before being wired into the service.",
+      "acceptanceCriteria": [
+        "File packages/code_execution_tool/src/code_execution_tool/task_log.py exists and defines a Pydantic v2 model TaskLogRecord with fields task_id, timestamp, command, workspace, requested_tier, sandbox_type, exit_code, success, timed_out, truncated, duration_ms, stdout_bytes, stderr_bytes — all with type annotations.",
+        "task_log.py defines resolve_log_path(override: str | None) -> pathlib.Path whose precedence is: explicit override > $CODE_EXEC_LOG_DIR/tasks.jsonl > $XDG_STATE_HOME/code-exec/tasks.jsonl > ~/.local/state/code-exec/tasks.jsonl.",
+        "task_log.py defines append_task_log(record: TaskLogRecord, path: pathlib.Path) -> None that creates parent directories, appends exactly one line of record.model_dump_json() followed by '\\n', and uses fcntl.flock(LOCK_EX) on posix. On OSError it writes a single stderr line starting with 'warning: task-log:' and returns without raising.",
+        "New file packages/code_execution_tool/tests/test_task_log.py covers: (a) TaskLogRecord round-trip through model_dump_json/model_validate_json, (b) resolve_log_path precedence for each of the four cases using monkeypatched env vars and HOME, (c) append_task_log writes a parseable JSONL line to a tmp_path, (d) a concurrency case that spawns 10 threads each writing one record and asserts the resulting file has exactly 10 parseable JSON lines.",
+        "`uv run pytest packages/code_execution_tool/tests/test_task_log.py -q` exits 0."
+      ],
+      "priority": 1,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-002",
+      "title": "Emit a task log record from execute_sandboxed()",
+      "description": "As an agent running code-exec I want every sandboxed execution to append one structured log entry, so that I can audit what tasks ran, which tier was chosen, and how long they took.",
+      "acceptanceCriteria": [
+        "execute_sandboxed() in packages/code_execution_tool/src/code_execution_tool/service.py measures wall-clock duration with time.monotonic() around the subprocess.run call and populates duration_ms on the log record.",
+        "execute_sandboxed() builds a TaskLogRecord and calls append_task_log() in a finally block so a record is written even when subprocess.run raises or times out; stdout_bytes and stderr_bytes are the byte lengths of the (truncated) stdout/stderr strings and no stdout/stderr content is included in the record.",
+        "Logging honors a new field SandboxPolicy.log_enabled: bool = True and SandboxPolicy.log_path: str | None = None defined in packages/code_execution_tool/src/code_execution_tool/models.py; when log_enabled is False, no record is appended.",
+        "packages/code_execution_tool/tests/test_service.py has a new test that calls execute_sandboxed() with log_path pointed at a tmp_path and asserts exactly one JSONL line is written whose parsed JSON contains the expected task_id (non-empty hex), sandbox_type matching the result, exit_code matching the result, and a numeric duration_ms >= 0.",
+        "packages/code_execution_tool/tests/test_models.py has new cases covering SandboxPolicy.log_enabled default True and SandboxPolicy.log_path default None, including a serialization round-trip.",
+        "`uv run pytest packages/code_execution_tool/tests/test_service.py packages/code_execution_tool/tests/test_models.py -q` exits 0."
+      ],
+      "priority": 2,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-003",
+      "title": "Expose --log-file and --no-log on the run CLI",
+      "description": "As a code-exec user I want CLI flags to control per-task logging, so that I can redirect the log to a custom path or disable it entirely for a single invocation.",
+      "acceptanceCriteria": [
+        "packages/code_execution_tool/src/code_execution_tool/cli.py adds --log-file PATH and --no-log options to the `run` command; --log-file maps to SandboxPolicy.log_path and --no-log maps to SandboxPolicy.log_enabled=False.",
+        "Passing both --log-file and --no-log exits non-zero with a SandboxError whose code is INVALID_INPUT and whose message mentions that the flags are mutually exclusive.",
+        "`code-exec run --help` output (captured via Typer's CliRunner) contains the literal strings '--log-file' and '--no-log'.",
+        "packages/code_execution_tool/tests/test_cli.py has new cases asserting (a) --log-file maps to policy.log_path, (b) --no-log maps to policy.log_enabled=False, (c) passing both produces the INVALID_INPUT error envelope on stdout.",
+        "`uv run pytest packages/code_execution_tool/tests/test_cli.py -q` exits 0."
+      ],
+      "priority": 3,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    },
+    {
+      "id": "US-004",
+      "title": "End-to-end test for per-task log file",
+      "description": "As a maintainer I want an E2E test that invokes code-exec as a real subprocess and verifies the task log file, so that the full wiring (CLI → service → writer → disk) is covered.",
+      "acceptanceCriteria": [
+        "packages/code_execution_tool/tests/test_e2e.py has a new TestClass (e.g. TestTaskLogE2E) that runs `python -m code_execution_tool.cli run --log-file <tmp>/tasks.jsonl --language python` with stdin 'print(\"hi\")' using the existing run_code_exec() helper pattern.",
+        "The test asserts the command exit code is 0 AND the envelope parsed from stdout has ok == true.",
+        "The test opens <tmp>/tasks.jsonl, splits on newlines, asserts exactly one non-empty line, json.loads that line, and asserts the parsed record has keys {task_id, timestamp, command, sandbox_type, exit_code, success, duration_ms, stdout_bytes, stderr_bytes} and that exit_code matches the envelope's exit_code.",
+        "A second test case in the same class runs the same command with --no-log and asserts that no log file is created at <tmp>/tasks.jsonl.",
+        "`uv run pytest packages/code_execution_tool/tests/test_e2e.py -q` exits 0.",
+        "`uv run pytest` run from the repo root exits 0."
+      ],
+      "priority": 4,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": ""
+    }
+  ]
+}
