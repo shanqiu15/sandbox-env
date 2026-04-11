@@ -1,0 +1,155 @@
+{
+  "project": "parity-e2e-r2",
+  "branchName": "ralph/parity-e2e-r2",
+  "description": "Close parity gaps between code-exec and Claude Code's native sandbox: profile system, network domain filtering, content scanner, streaming wrap, and denial telemetry.",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Add profile/config loader with merge semantics and bundled default",
+      "description": "Implement a ProfileFile model and a profile.py loader that merges CLI flags > project .sandbox/profile.json > user ~/.config/sandbox-env/profile.json > bundled defaults. Ship a default_profile.json as package data. Add code-exec init subcommand.",
+      "acceptanceCriteria": [
+        "ProfileFile Pydantic model exists in models.py with fields: name, tier, fail_if_unavailable, timeout, writable_paths, readable_paths, deny_read_paths, allow_read_paths, extra_denied_paths, allow_network, allowed_domains, excluded_commands, content_scan_mode, content_scan_allowlist",
+        "SandboxPolicy model extended with: allowed_domains, deny_read_paths, allow_read_paths, extra_denied_paths, excluded_commands, fail_if_unavailable, content_scan_mode, content_scan_allowlist fields",
+        "profile.py module exists with load_profile(cwd: Path) -> SandboxPolicy that implements the 4-layer merge (CLI > project > user > built-in)",
+        "Array fields are merged via union+dedup; scalar fields use highest-precedence non-null wins",
+        "resources/default_profile.json exists and is declared as package data in pyproject.toml",
+        "code-exec init [--force] copies bundled default to ~/.config/sandbox-env/profile.json",
+        "cli.py calls load_profile() before applying CLI flag overrides in the run command",
+        "uv run pytest packages/code_execution_tool/tests/ passes with new tests for profile merge logic (at least 5 test cases covering: empty profiles, scalar override, array union, missing files, first-run install)"
+      ],
+      "priority": 1,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": "Foundation story — all subsequent stories depend on the extended SandboxPolicy fields being present."
+    },
+    {
+      "id": "US-002",
+      "title": "Implement substring-based deny_read_paths and allow_read_paths in all tiers",
+      "description": "Upgrade path_security.py to support substring pattern matching for deny_read_paths (e.g., '.ssh' blocks any path containing /.ssh/). Wire deny/allow rules through Seatbelt, bwrap, and Docker tiers. Add extra_denied_paths merge with DEFAULT_DENIED_PATHS.",
+      "acceptanceCriteria": [
+        "path_security.py exports DEFAULT_DENIED_PATHS tuple (promoted from the existing hardcoded WRITE_DENIED_PREFIXES)",
+        "New function match_deny_patterns(path: str, patterns: list[str]) -> bool implements substring matching: absolute paths match as subpath prefixes, relative tokens match as substring anywhere in the resolved path",
+        "tier2_seatbelt.py emits (deny file-read* ...) rules for deny_read_paths entries and (allow file-read* ...) for allow_read_paths entries, with allow rules ordered after deny",
+        "tier2_bwrap.py adds --tmpfs mounts for each resolved deny_read_paths match",
+        "tier3_docker.py adds tmpfs mounts over each resolved deny_read_paths match",
+        "code-exec run --command 'cat ~/.ssh/id_rsa' with deny_read_paths containing '.ssh' in the profile results in a non-zero exit on macOS (Seatbelt tier)",
+        "uv run pytest passes with tests covering: substring match logic, absolute path match, allow overriding deny, extra_denied_paths merging with defaults"
+      ],
+      "priority": 2,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": "Depends on US-001 for the new SandboxPolicy fields. The Seatbelt regex fallback for substring patterns is the trickiest part."
+    },
+    {
+      "id": "US-003",
+      "title": "Add fail_if_unavailable and excluded_commands to service layer",
+      "description": "When fail_if_unavailable is set, select_sandbox raises SandboxError(SANDBOX_UNAVAILABLE) instead of silently falling back. excluded_commands glob patterns cause matching commands to run unsandboxed with sandbox_type='excluded' in the result.",
+      "acceptanceCriteria": [
+        "SandboxPolicy.fail_if_unavailable=True + unavailable tier -> SandboxError with code='SANDBOX_UNAVAILABLE' and non-zero exit",
+        "CLI flag --fail-if-unavailable and env var SANDBOX_FAIL_IF_UNAVAILABLE are wired through cli.py",
+        "excluded_commands list in SandboxPolicy; service.py checks argv against glob patterns before wrapping",
+        "Matched excluded commands run unsandboxed and result envelope has sandbox_type='excluded' (add 'excluded' to SandboxType enum)",
+        "uv run pytest passes with tests: fail_if_unavailable raises on mock-unavailable tier, excluded_commands pattern matching works for 'docker *' style globs, non-matching commands still get sandboxed"
+      ],
+      "priority": 3,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": "Relatively small story. excluded_commands only applies in wrap path per spec but implement the check in service.py so it's available to both."
+    },
+    {
+      "id": "US-004",
+      "title": "Implement network domain allow-list with localhost filtering proxy",
+      "description": "Build network_policy.py (wildcard→regex domain matcher) and proxy.py (stdlib HTTP/HTTPS CONNECT proxy bound to 127.0.0.1:ephemeral). Wire proxy lifecycle into service.py: start before command, inject HTTP_PROXY/HTTPS_PROXY env vars, stop after. Modify tiers to restrict outbound to localhost when allowed_domains is set.",
+      "acceptanceCriteria": [
+        "network_policy.py exists with compile_domain_list(domains: list[str]) -> re.Pattern and match(host: str, pattern: re.Pattern) -> bool supporting wildcards like '*.npmjs.org'",
+        "proxy.py implements a stdlib-only HTTP CONNECT proxy that checks Host/CONNECT target against the allow-list and returns 403 for non-matching domains",
+        "Proxy binds 127.0.0.1:<ephemeral> and exports HTTP_PROXY, HTTPS_PROXY, NO_PROXY into child env",
+        "tier2_seatbelt.py restricts network-outbound to localhost when allowed_domains is non-empty (replaces blanket allow network-outbound)",
+        "tier2_bwrap.py keeps network when allowed_domains is set (no --unshare-net) and sets proxy env vars",
+        "tier3_docker.py uses --network bridge + proxy env vars when allowed_domains is set",
+        "E2E test: allowed_domains=['example.com'] allows curl to example.com but blocks curl to other.com (test with actual curl subprocess on macOS)",
+        "uv run pytest passes with unit tests for domain matching (wildcards, exact, reject) and proxy allow/deny logic"
+      ],
+      "priority": 4,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": "Biggest implementation effort. The proxy must handle CONNECT tunnels correctly. Acceptable to start simple (no body inspection — that's US-005's job). Document bwrap limitation: domain filtering only works with allow_network=true."
+    },
+    {
+      "id": "US-005",
+      "title": "Build content scanner with hermes-agent-style regex patterns",
+      "description": "Create content_scanner.py with vendored+pruned threat patterns from hermes-agent. Implement scan_text() returning ScanResult with verdict and findings. Integrate at proxy boundary (scan CONNECT targets and HTTP bodies) and at command entry in service.py.",
+      "acceptanceCriteria": [
+        "content_scanner.py exists with THREAT_PATTERNS list covering categories: injection, exfiltration, destructive, network, obfuscation, supply_chain, credential_exposure, privilege_escalation",
+        "INVISIBLE_CHARS set defined for unicode injection detection",
+        "scan_text(text: str, *, origin: str) -> ScanResult returns verdict in ('safe', 'caution', 'dangerous') with Finding dataclass list",
+        "Findings deduped by (pattern_id, line_number)",
+        "SandboxPolicy.content_scan_mode='warn' logs findings to stderr but proceeds; 'block' + dangerous verdict raises SandboxError(code='CONTENT_BLOCKED')",
+        "SandboxPolicy.content_scan_allowlist suppresses matching findings",
+        "proxy.py calls scan_text on CONNECT targets and HTTP request bodies (first 64KB)",
+        "service.py calls scan_text on joined argv and stdin content before spawning",
+        "uv run pytest passes with per-category positive and negative test cases (at least 8 patterns tested), warn-mode-proceeds test, block-mode-raises test, allowlist-suppression test"
+      ],
+      "priority": 5,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": "Vendor patterns from hermes-agent skills_guard.py. Drop persistence and allowed_tools patterns. Keep the scanner fast — regex-only, no ML."
+    },
+    {
+      "id": "US-006",
+      "title": "Implement code-exec wrap streaming subcommand",
+      "description": "Add a wrap.py module and code-exec wrap CLI subcommand that runs a command inside the sandbox with streaming stdio passthrough (no JSON envelope, no capture). Propagate exit codes and forward signals to the child process.",
+      "acceptanceCriteria": [
+        "wrap.py module exists with a run_wrap(command: list[str], policy: SandboxPolicy, workspace: str) -> int function that returns the child exit code",
+        "code-exec wrap -- <command> streams stdout/stderr directly to parent's stdout/stderr with no buffering or JSON wrapping",
+        "Child exit code becomes code-exec's exit code (verified: wrap -- bash -c 'exit 7' returns 7)",
+        "SIGINT/SIGTERM forwarded to child: wrap -- sleep 60 then kill -INT <pid> terminates child and parent promptly",
+        "Profile loading and content scanning apply to wrap (policy merged, argv scanned before spawn)",
+        "excluded_commands check applies in wrap path",
+        "Proxy is started if allowed_domains is configured (child gets proxy env vars)",
+        "uv run pytest passes with tests: exit code propagation, streaming output appears line-by-line (not batched), signal forwarding (SIGTERM)"
+      ],
+      "priority": 6,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": "This is the load-bearing feature for ralph-harness integration. Must use Popen (not execvp) because the proxy process needs to stay alive alongside the child."
+    },
+    {
+      "id": "US-007",
+      "title": "Add permission-denial telemetry and suggested profile patches",
+      "description": "Create denial_parser.py that parses per-tier denial signatures from stderr/system logs. Augment the error envelope with denials list and suggested_profile_patch. Append denials to ~/.local/state/code-exec/denials.jsonl.",
+      "acceptanceCriteria": [
+        "denial_parser.py exists with parse_denials(stderr: str, sandbox_type: SandboxType) -> list[Denial] where Denial has fields: kind, path|host, profile_field, note",
+        "Seatbelt parser extracts denied paths from 'deny(1) file-read-data /path' patterns (from stderr or log show output)",
+        "bwrap parser extracts denied paths from 'Permission denied' + path patterns in stderr",
+        "Docker parser handles exit code 125/126 and mount permission errors",
+        "SandboxResult error envelope extended with optional denials list and suggested_profile_patch dict",
+        "On non-zero exit with detected denials, result includes suggested_profile_patch that is valid ProfileFile JSON",
+        "Denials appended to ~/.local/state/code-exec/denials.jsonl (one JSON object per line, creates directory if needed)",
+        "Non-fatal denials (success=true but denial signatures in stderr) logged to stderr as 'code-exec: observed denial: ...'",
+        "uv run pytest passes with fixture-based tests replaying real tier stderr blobs and asserting correct extraction"
+      ],
+      "priority": 7,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": "Seatbelt denials may require reading macOS unified log (log show --last 30s). If that's too slow/unreliable, fall back to stderr-only parsing."
+    },
+    {
+      "id": "US-008",
+      "title": "Add print-policy and enhance check subcommands",
+      "description": "Add code-exec print-policy that dumps the fully merged effective policy as JSON. Enhance code-exec check to accept --profile for validation. Ensure all new CLI subcommands and flags are documented via --help.",
+      "acceptanceCriteria": [
+        "code-exec print-policy outputs the merged SandboxPolicy as formatted JSON to stdout",
+        "code-exec print-policy --profile ./.sandbox/profile.json uses the specified profile in the merge",
+        "code-exec check --profile validates the profile file and reports errors",
+        "All new subcommands (wrap, print-policy, init) appear in code-exec --help",
+        "All new flags (--fail-if-unavailable, --profile, --allowed-domain) appear in code-exec run --help",
+        "uv run pytest passes with CLI tests asserting print-policy output is valid JSON matching SandboxPolicy schema, init creates file, check --profile reports invalid profile"
+      ],
+      "priority": 8,
+      "status": "not_implemented",
+      "attempts": 0,
+      "notes": "Small polish story. Can be done quickly after all the underlying machinery is in place."
+    }
+  ]
+}
