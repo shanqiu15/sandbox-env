@@ -26,6 +26,8 @@ def _resolve_defaults() -> dict[str, Any]:
         "max_output_bytes": int(os.getenv("SANDBOX_MAX_OUTPUT", "50000")),
         "allow_network": os.getenv("SANDBOX_ALLOW_NETWORK", "").lower()
         in ("1", "true", "yes"),
+        "fail_if_unavailable": os.getenv("SANDBOX_FAIL_IF_UNAVAILABLE", "").lower()
+        in ("1", "true", "yes"),
         "docker_image": os.getenv("SANDBOX_DOCKER_IMAGE", "python:3.12-slim"),
         "docker_memory": os.getenv("SANDBOX_DOCKER_MEMORY", "512m"),
         "docker_cpus": float(os.getenv("SANDBOX_DOCKER_CPUS", "1.0")),
@@ -145,6 +147,8 @@ def run_cli(
     )
     if fail_if_unavailable is not None:
         policy_kwargs["fail_if_unavailable"] = fail_if_unavailable
+    elif defaults["fail_if_unavailable"]:
+        policy_kwargs["fail_if_unavailable"] = True
     policy = SandboxPolicy(**policy_kwargs)
 
     # Execute

@@ -1,5 +1,6 @@
 """Service layer for sandboxed code execution."""
 
+import fnmatch
 import os
 import shutil
 import subprocess
@@ -96,6 +97,66 @@ def select_sandbox(
     return SandboxTier.PROCESS, SandboxType.PROCESS
 
 
+def _command_matches_excluded(
+    command: list[str],
+    patterns: list[str],
+) -> bool:
+    """Return True if command matches any glob pattern in patterns.
+
+    Patterns are matched against both argv[0] and the joined command string.
+    """
+    if not command or not patterns:
+        return False
+    argv0 = command[0]
+    joined = " ".join(command)
+    for pattern in patterns:
+        if fnmatch.fnmatchcase(argv0, pattern) or fnmatch.fnmatchcase(joined, pattern):
+            return True
+    return False
+
+
+def _run_unsandboxed(
+    command: list[str],
+    policy: SandboxPolicy,
+    workspace: str,
+) -> SandboxResult:
+    """Run a command directly with no sandbox wrapping (excluded-commands path)."""
+    timed_out = False
+    stdout = ""
+    stderr = ""
+    exit_code = 0
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=policy.timeout,
+            cwd=workspace,
+        )
+        stdout = result.stdout
+        stderr = result.stderr
+        exit_code = result.returncode
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        raw_stdout = exc.stdout or ""
+        raw_stderr = exc.stderr or ""
+        stdout = raw_stdout if isinstance(raw_stdout, str) else raw_stdout.decode("utf-8", errors="replace")
+        stderr = raw_stderr if isinstance(raw_stderr, str) else raw_stderr.decode("utf-8", errors="replace")
+        exit_code = -1
+
+    stdout, stdout_truncated = _truncate(stdout, policy.max_output_bytes)
+    stderr, stderr_truncated = _truncate(stderr, policy.max_output_bytes)
+    return SandboxResult(
+        success=(exit_code == 0 and not timed_out),
+        stdout=stdout,
+        stderr=stderr,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        truncated=stdout_truncated or stderr_truncated,
+        sandbox_type=SandboxType.EXCLUDED,
+    )
+
+
 def execute_sandboxed(
     command: list[str],
     policy: SandboxPolicy,
@@ -113,6 +174,10 @@ def execute_sandboxed(
             message=f"Workspace directory does not exist: {workspace}",
         )
 
+    # Escape hatch: commands matching excluded_commands run unsandboxed.
+    if _command_matches_excluded(command, policy.excluded_commands):
+        return _run_unsandboxed(command, policy, workspace)
+
     # Resolve and validate paths
     policy = resolve_policy_paths(policy, workspace)
 
@@ -123,6 +188,19 @@ def execute_sandboxed(
 
     # Select sandbox
     effective_tier, sandbox_type = select_sandbox(policy.tier, workspace)
+    if policy.fail_if_unavailable and effective_tier != policy.tier:
+        raise SandboxError(
+            code="SANDBOX_UNAVAILABLE",
+            message=(
+                f"Requested sandbox tier {policy.tier.value!r} is unavailable "
+                f"on this host (would fall back to {effective_tier.value!r}); "
+                "fail_if_unavailable=true"
+            ),
+            details={
+                "requested_tier": policy.tier.value,
+                "fallback_tier": effective_tier.value,
+            },
+        )
 
     # Create temp directory
     tmpdir = tempfile.mkdtemp(prefix="sandbox-")

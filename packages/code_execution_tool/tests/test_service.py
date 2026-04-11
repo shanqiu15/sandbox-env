@@ -17,6 +17,7 @@ from code_execution_tool.models import (
     SandboxType,
 )
 from code_execution_tool.service import (
+    _command_matches_excluded,
     _truncate,
     check_availability,
     execute_sandboxed,
@@ -353,3 +354,149 @@ class TestCheckAvailability:
         assert "seatbelt" in result.details
         assert "bwrap" in result.details
         assert "docker" in result.details
+
+
+# ---------------------------------------------------------------------------
+# fail_if_unavailable
+# ---------------------------------------------------------------------------
+
+class TestFailIfUnavailable:
+    """Tests for policy.fail_if_unavailable hard-fail behavior."""
+
+    @pytest.fixture
+    def workspace(self, tmp_path):
+        return str(tmp_path)
+
+    @patch("code_execution_tool.service.check_docker")
+    @patch("code_execution_tool.service.check_bwrap")
+    @patch("code_execution_tool.service.sys")
+    def test_raises_when_docker_unavailable_and_flag_set(
+        self, mock_sys, mock_bwrap, mock_docker, workspace
+    ):
+        mock_docker.return_value = DockerStatus(available=False, error="no daemon")
+        mock_bwrap.return_value = BwrapStatus(available=False, error="no bwrap")
+        mock_sys.platform = "linux"
+        mock_sys.stderr = sys.stderr
+        with pytest.raises(SandboxError) as exc_info:
+            execute_sandboxed(
+                ["echo", "hi"],
+                SandboxPolicy(
+                    tier=SandboxTier.DOCKER,
+                    fail_if_unavailable=True,
+                ),
+                workspace,
+            )
+        assert exc_info.value.code == "SANDBOX_UNAVAILABLE"
+        assert exc_info.value.details["requested_tier"] == "docker"
+        assert exc_info.value.details["fallback_tier"] != "docker"
+
+    @patch("code_execution_tool.service.check_docker")
+    @patch("code_execution_tool.service.check_bwrap")
+    @patch("code_execution_tool.service.sys")
+    def test_silent_fallback_when_flag_false(
+        self, mock_sys, mock_bwrap, mock_docker, workspace
+    ):
+        mock_docker.return_value = DockerStatus(available=False, error="no daemon")
+        mock_bwrap.return_value = BwrapStatus(available=False, error="no bwrap")
+        mock_sys.platform = "linux"
+        mock_sys.stderr = sys.stderr
+        # Should fall back to PROCESS without raising
+        result = execute_sandboxed(
+            ["echo", "hi"],
+            SandboxPolicy(
+                tier=SandboxTier.DOCKER,
+                fail_if_unavailable=False,
+            ),
+            workspace,
+        )
+        assert result.sandbox_type == SandboxType.PROCESS
+        assert result.success is True
+
+    def test_no_raise_when_requested_tier_available(self, workspace):
+        # PROCESS tier is always available
+        result = execute_sandboxed(
+            ["echo", "hi"],
+            SandboxPolicy(
+                tier=SandboxTier.PROCESS,
+                fail_if_unavailable=True,
+            ),
+            workspace,
+        )
+        assert result.success is True
+
+
+# ---------------------------------------------------------------------------
+# excluded_commands
+# ---------------------------------------------------------------------------
+
+class TestExcludedCommands:
+    """Tests for the excluded_commands glob-based escape hatch."""
+
+    @pytest.fixture
+    def workspace(self, tmp_path):
+        return str(tmp_path)
+
+    def test_match_argv0(self):
+        assert _command_matches_excluded(["docker", "ps"], ["docker*"]) is True
+
+    def test_match_joined(self):
+        assert (
+            _command_matches_excluded(["bash", "-c", "colima start"], ["*colima*"])
+            is True
+        )
+
+    def test_negative_no_match(self):
+        assert _command_matches_excluded(["echo", "hi"], ["docker*"]) is False
+
+    def test_empty_patterns(self):
+        assert _command_matches_excluded(["echo", "hi"], []) is False
+
+    def test_empty_command(self):
+        assert _command_matches_excluded([], ["echo*"]) is False
+
+    def test_multiple_patterns_first_wins(self):
+        assert (
+            _command_matches_excluded(
+                ["colima", "status"], ["docker*", "colima*"]
+            )
+            is True
+        )
+
+    def test_excluded_command_runs_unsandboxed(self, workspace):
+        result = execute_sandboxed(
+            ["echo", "excluded-path"],
+            SandboxPolicy(
+                tier=SandboxTier.OS,
+                excluded_commands=["echo*"],
+            ),
+            workspace,
+        )
+        assert result.success is True
+        assert result.sandbox_type == SandboxType.EXCLUDED
+        assert "excluded-path" in result.stdout
+
+    def test_non_excluded_still_sandboxed(self, workspace):
+        result = execute_sandboxed(
+            ["echo", "plain"],
+            SandboxPolicy(
+                tier=SandboxTier.PROCESS,
+                excluded_commands=["docker*"],
+            ),
+            workspace,
+        )
+        assert result.sandbox_type == SandboxType.PROCESS
+
+    def test_excluded_skips_path_validation(self, workspace):
+        """An excluded command bypasses write-path validation."""
+        result = execute_sandboxed(
+            ["echo", "hi"],
+            SandboxPolicy(
+                tier=SandboxTier.PROCESS,
+                excluded_commands=["echo*"],
+                # This would normally raise PATH_DENIED
+                write_paths=["~/.ssh/id_rsa"],
+            ),
+            workspace,
+        )
+        assert result.sandbox_type == SandboxType.EXCLUDED
+        assert result.success is True

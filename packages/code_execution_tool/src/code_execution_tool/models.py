@@ -19,6 +19,7 @@ class SandboxType(str, Enum):
     SEATBELT = "seatbelt"
     BWRAP = "bwrap"
     DOCKER = "docker"
+    EXCLUDED = "excluded"
 
 
 class SandboxPolicy(BaseModel):
