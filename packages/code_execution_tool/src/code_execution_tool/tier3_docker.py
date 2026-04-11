@@ -5,6 +5,7 @@ import shutil
 import subprocess
 
 from code_execution_tool.models import DockerStatus, SandboxPolicy
+from code_execution_tool.path_security import expand_read_pattern
 
 DOCKER_SEARCH_PATHS: list[str] = [
     "/usr/local/bin/docker",
@@ -91,6 +92,11 @@ def build_docker_command(
     for path in policy.read_paths:
         resolved = os.path.realpath(path)
         args.extend(["-v", f"{resolved}:{resolved}:ro"])
+
+    # Deny read paths — overlay each expanded match with an in-container tmpfs.
+    for pattern in policy.deny_read_paths:
+        for match in expand_read_pattern(pattern):
+            args.extend(["--tmpfs", f"{match}:rw,nosuid,nodev,size=16m"])
 
     # Image
     args.append(policy.docker_image)

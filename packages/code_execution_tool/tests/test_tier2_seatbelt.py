@@ -129,6 +129,80 @@ class TestBuildSeatbeltPolicy:
         assert "READABLE_ROOT" not in policy_str
 
 
+class TestSeatbeltDenyAllowReads:
+    """Tests for deny_read_paths / allow_read_paths rule generation."""
+
+    def test_absolute_deny_emits_subpath_rule(self):
+        policy = SandboxPolicy(deny_read_paths=["/tmp/fake_secret_dir"])
+        policy_str, _ = build_seatbelt_policy(policy, "/work", "/tmp/x")
+        assert '(deny file-read* (subpath "/tmp/fake_secret_dir"))' in policy_str
+
+    def test_allow_emitted_after_deny_for_last_match_wins(self):
+        policy = SandboxPolicy(
+            deny_read_paths=["/tmp/fake_deny"],
+            allow_read_paths=["/tmp/fake_allow"],
+        )
+        policy_str, _ = build_seatbelt_policy(policy, "/work", "/tmp/x")
+        deny_idx = policy_str.index('(deny file-read* (subpath "/tmp/fake_deny"))')
+        allow_idx = policy_str.index(
+            '(allow file-read* (subpath "/tmp/fake_allow"))'
+        )
+        # sandbox-exec is last-match-wins — allow must come after deny.
+        assert deny_idx < allow_idx
+
+    def test_deny_emitted_after_home_allow(self):
+        policy = SandboxPolicy(deny_read_paths=["/tmp/fake_deny"])
+        policy_str, _ = build_seatbelt_policy(policy, "/work", "/tmp/x")
+        deny_idx = policy_str.index('(deny file-read* (subpath "/tmp/fake_deny"))')
+        home_idx = policy_str.index('(allow file-read* (subpath (param "HOME")))')
+        assert home_idx < deny_idx
+
+    def test_substring_pattern_emits_regex_fallback(self):
+        policy = SandboxPolicy(deny_read_paths=[".totally-unique-marker"])
+        policy_str, _ = build_seatbelt_policy(policy, "/work", "/tmp/x")
+        # Regex fallback must escape the dot
+        assert 'regex' in policy_str
+        assert '\\.totally-unique-marker' in policy_str
+
+    def test_substring_pattern_glob_expansion(self, tmp_path, monkeypatch):
+        fake_home = tmp_path / "alice"
+        (fake_home / ".ssh").mkdir(parents=True)
+        monkeypatch.setattr(
+            "code_execution_tool.path_security.SUBSTRING_SEARCH_ROOTS",
+            (str(tmp_path / "*"),),
+        )
+        policy = SandboxPolicy(deny_read_paths=[".ssh"])
+        policy_str, _ = build_seatbelt_policy(policy, "/work", "/tmp/x")
+        expected = str(fake_home / ".ssh")
+        assert f'(deny file-read* (subpath "{expected}"))' in policy_str
+        # Regex fallback for substring tokens
+        assert '(deny file-read* (regex #".*/\\.ssh(/.*)?$"))' in policy_str
+
+    def test_allow_read_paths_substring_expansion(self, tmp_path, monkeypatch):
+        fake_home = tmp_path / "bob"
+        (fake_home / ".ssh").mkdir(parents=True)
+        monkeypatch.setattr(
+            "code_execution_tool.path_security.SUBSTRING_SEARCH_ROOTS",
+            (str(tmp_path / "*"),),
+        )
+        policy = SandboxPolicy(
+            deny_read_paths=[".ssh"],
+            allow_read_paths=[".ssh"],
+        )
+        policy_str, _ = build_seatbelt_policy(policy, "/work", "/tmp/x")
+        expected = str(fake_home / ".ssh")
+        assert f'(allow file-read* (subpath "{expected}"))' in policy_str
+        # allow wins under last-match semantics — allow comes after deny.
+        deny_idx = policy_str.index(f'(deny file-read* (subpath "{expected}"))')
+        allow_idx = policy_str.index(f'(allow file-read* (subpath "{expected}"))')
+        assert deny_idx < allow_idx
+
+    def test_no_deny_rules_when_unset(self):
+        policy = SandboxPolicy()
+        policy_str, _ = build_seatbelt_policy(policy, "/work", "/tmp/x")
+        assert '(deny file-read*' not in policy_str
+
+
 class TestBuildSeatbeltCommand:
     """Tests for build_seatbelt_command()."""
 

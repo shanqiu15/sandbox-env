@@ -12,6 +12,7 @@ import typer
 from cli_common import format_error, format_result
 from code_execution_tool.errors import SandboxError
 from code_execution_tool.models import SandboxPolicy, SandboxTier
+from code_execution_tool.path_security import expand_read_patterns
 from code_execution_tool.profile import install_default_profile, load_profile
 from code_execution_tool.service import check_availability, execute_sandboxed
 
@@ -133,8 +134,18 @@ def run_cli(
         typer.echo(format_error(exc))
         raise typer.Exit(1)
 
-    # Build policy
-    policy_kwargs: dict[str, Any] = dict(
+    # Build policy: start from the merged profile, then apply CLI overrides.
+    try:
+        base_policy = load_profile(
+            Path.cwd(),
+            explicit_path=Path(profile) if profile else None,
+        )
+    except SandboxError as exc:
+        typer.echo(format_error(exc))
+        raise typer.Exit(1)
+
+    policy_kwargs: dict[str, Any] = base_policy.model_dump()
+    policy_kwargs.update(
         tier=sandbox_tier,
         timeout=effective_timeout,
         allow_network=effective_allow_network,
@@ -142,9 +153,20 @@ def run_cli(
         docker_image=effective_image,
         docker_memory=effective_memory,
         docker_cpus=effective_cpus,
-        write_paths=writable_path or [],
-        read_paths=readable_path or [],
     )
+    # Union additional read/write paths from CLI flags onto the profile lists.
+    if writable_path:
+        merged_writes = list(base_policy.write_paths)
+        for p in writable_path:
+            if p not in merged_writes:
+                merged_writes.append(p)
+        policy_kwargs["write_paths"] = merged_writes
+    if readable_path:
+        merged_reads = list(base_policy.read_paths)
+        for p in readable_path:
+            if p not in merged_reads:
+                merged_reads.append(p)
+        policy_kwargs["read_paths"] = merged_reads
     if fail_if_unavailable is not None:
         policy_kwargs["fail_if_unavailable"] = fail_if_unavailable
     elif defaults["fail_if_unavailable"]:
@@ -230,7 +252,16 @@ def print_policy_cli(
     except SandboxError as exc:
         typer.echo(format_error(exc))
         raise typer.Exit(1)
-    typer.echo(json.dumps(policy.model_dump(mode="json"), indent=2, sort_keys=True))
+    payload = policy.model_dump(mode="json")
+    if policy.deny_read_paths:
+        payload["deny_read_paths_expanded"] = expand_read_patterns(
+            policy.deny_read_paths
+        )
+    if policy.allow_read_paths:
+        payload["allow_read_paths_expanded"] = expand_read_patterns(
+            policy.allow_read_paths
+        )
+    typer.echo(json.dumps(payload, indent=2, sort_keys=True))
 
 
 @app.command("init")

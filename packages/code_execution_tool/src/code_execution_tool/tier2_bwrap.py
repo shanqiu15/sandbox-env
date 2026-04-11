@@ -5,6 +5,7 @@ import shutil
 import subprocess
 
 from code_execution_tool.models import BwrapStatus, SandboxPolicy
+from code_execution_tool.path_security import expand_read_pattern
 
 
 def check_bwrap() -> BwrapStatus:
@@ -66,6 +67,11 @@ def build_bwrap_command(
     for path in policy.write_paths:
         resolved = os.path.realpath(path)
         args.extend(["--bind", resolved, resolved])
+
+    # Deny read paths — mask each glob-expanded match with a tmpfs overlay.
+    for pattern in policy.deny_read_paths:
+        for match in expand_read_pattern(pattern):
+            args.extend(["--tmpfs", match])
 
     # Device and proc
     args.extend(["--dev", "/dev"])

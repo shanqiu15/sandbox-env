@@ -1,6 +1,9 @@
 """Tier 2 macOS Seatbelt backend — sandbox-exec with parameterized policy."""
 
+import os
+
 from code_execution_tool.models import SandboxPolicy
+from code_execution_tool.path_security import expand_read_pattern
 
 SEATBELT_EXECUTABLE: str = "/usr/bin/sandbox-exec"
 
@@ -93,6 +96,21 @@ def build_seatbelt_policy(
         "-D", f"HOME={__import__('os').path.expanduser('~')}",
     ]
 
+    deny_read_lines: list[str] = []
+    for pattern in policy.deny_read_paths:
+        for match in expand_read_pattern(pattern):
+            deny_read_lines.append(f'(deny file-read* (subpath "{match}"))')
+        if not os.path.isabs(os.path.expanduser(pattern)):
+            escaped = pattern.replace("\\", "\\\\").replace('"', '\\"').replace(".", "\\.")
+            deny_read_lines.append(
+                f'(deny file-read* (regex #".*/{escaped}(/.*)?$"))'
+            )
+
+    allow_read_lines: list[str] = []
+    for pattern in policy.allow_read_paths:
+        for match in expand_read_pattern(pattern):
+            allow_read_lines.append(f'(allow file-read* (subpath "{match}"))')
+
     policy_lines: list[str] = []
 
     # Additional writable paths
@@ -113,8 +131,18 @@ def build_seatbelt_policy(
         policy_lines.append("(allow system-socket)")
 
     policy_str = SEATBELT_BASE_POLICY
+
     if policy_lines:
         policy_str += "\n" + "\n".join(policy_lines) + "\n"
+
+    # Deny-read and allow-read rules are appended AT THE END so they win
+    # under sandbox-exec's last-match semantics — any broader HOME/workspace
+    # allow earlier in the policy is overridden by these tail rules. The
+    # allow_read_paths block comes AFTER deny_read_paths so an explicit
+    # re-allow beats a deny for the same subtree.
+    tail_rules: list[str] = deny_read_lines + allow_read_lines
+    if tail_rules:
+        policy_str += "\n" + "\n".join(tail_rules) + "\n"
 
     return policy_str, params
 
