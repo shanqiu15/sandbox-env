@@ -1,6 +1,7 @@
 """Data models for sandboxed code execution."""
 
 from enum import Enum
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -40,6 +41,22 @@ class SandboxPolicy(BaseModel):
         description="Docker memory limit")
     docker_cpus: float = Field(default=1.0, gt=0,
         description="Docker CPU limit")
+    allowed_domains: list[str] = Field(default_factory=list,
+        description="Network domain allow-list for proxy filtering")
+    deny_read_paths: list[str] = Field(default_factory=list,
+        description="Substring patterns to deny reads (e.g. '.ssh')")
+    allow_read_paths: list[str] = Field(default_factory=list,
+        description="Explicit re-allow within a deny region")
+    extra_denied_paths: list[str] = Field(default_factory=list,
+        description="Additive user-scope write blocklist")
+    excluded_commands: list[str] = Field(default_factory=list,
+        description="Glob patterns for commands that run unsandboxed")
+    fail_if_unavailable: bool = Field(default=False,
+        description="Hard-fail instead of silent tier fallback")
+    content_scan_mode: Literal["off", "warn", "block"] = Field(default="warn",
+        description="Content scanner enforcement mode")
+    content_scan_allowlist: list[str] = Field(default_factory=list,
+        description="Regex patterns that suppress scanner findings")
 
 
 class SandboxResult(BaseModel):
@@ -51,6 +68,12 @@ class SandboxResult(BaseModel):
     timed_out: bool = Field(default=False, description="Whether execution timed out")
     truncated: bool = Field(default=False, description="Whether output was truncated")
     sandbox_type: SandboxType = Field(description="Concrete sandbox used")
+    warnings: list[dict[str, Any]] = Field(default_factory=list,
+        description="Non-fatal findings from content scanner or denial parser")
+    denials: list[dict[str, Any]] = Field(default_factory=list,
+        description="Sandbox denial details when execution was blocked")
+    suggested_profile_patch: dict[str, Any] = Field(default_factory=dict,
+        description="Profile changes that would allow the denied operations")
 
 
 class SandboxAvailability(BaseModel):
@@ -80,3 +103,25 @@ class DockerStatus(BaseModel):
     path: str | None = None
     version: str | None = None
     error: str | None = None
+
+
+class ProfileFile(BaseModel):
+    """Profile configuration file with optional fields for merge semantics."""
+    name: str = Field(default="default", description="Profile name")
+    tier: SandboxTier | None = None
+    read_paths: list[str] | None = None
+    write_paths: list[str] | None = None
+    allow_network: bool | None = None
+    timeout: int | None = Field(default=None, gt=0, le=600)
+    max_output_bytes: int | None = Field(default=None, gt=0)
+    docker_image: str | None = None
+    docker_memory: str | None = None
+    docker_cpus: float | None = Field(default=None, gt=0)
+    allowed_domains: list[str] | None = None
+    deny_read_paths: list[str] | None = None
+    allow_read_paths: list[str] | None = None
+    extra_denied_paths: list[str] | None = None
+    excluded_commands: list[str] | None = None
+    fail_if_unavailable: bool | None = None
+    content_scan_mode: Literal["off", "warn", "block"] | None = None
+    content_scan_allowlist: list[str] | None = None

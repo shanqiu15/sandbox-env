@@ -7,9 +7,12 @@ import pytest
 
 from code_execution_tool.models import SandboxPolicy
 from code_execution_tool.path_security import (
+    DEFAULT_DENIED_PATHS,
     WRITE_DENIED_PATHS,
     WRITE_DENIED_PREFIXES,
+    merge_denied_paths,
     resolve_policy_paths,
+    substring_match,
     validate_write_path,
 )
 
@@ -159,3 +162,102 @@ class TestResolvePolicyPaths:
         resolved = resolve_policy_paths(policy, "/workspace")
         assert resolved.timeout == 60
         assert resolved.allow_network is True
+
+
+class TestDefaultDeniedPaths:
+    """DEFAULT_DENIED_PATHS contains the expected sensitive path patterns."""
+
+    def test_is_tuple(self):
+        assert isinstance(DEFAULT_DENIED_PATHS, tuple)
+
+    def test_contains_ssh(self):
+        assert ".ssh" in DEFAULT_DENIED_PATHS
+
+    def test_contains_gnupg(self):
+        assert ".gnupg" in DEFAULT_DENIED_PATHS
+
+    def test_contains_aws(self):
+        assert ".aws" in DEFAULT_DENIED_PATHS
+
+    def test_contains_kube(self):
+        assert ".kube" in DEFAULT_DENIED_PATHS
+
+    def test_contains_docker(self):
+        assert ".docker" in DEFAULT_DENIED_PATHS
+
+    def test_contains_netrc(self):
+        assert ".netrc" in DEFAULT_DENIED_PATHS
+
+    def test_contains_config_gh(self):
+        assert ".config/gh" in DEFAULT_DENIED_PATHS
+
+    def test_contains_env(self):
+        assert ".env" in DEFAULT_DENIED_PATHS
+
+    def test_not_empty(self):
+        assert len(DEFAULT_DENIED_PATHS) > 0
+
+
+class TestSubstringMatch:
+    """substring_match checks path-segment-bounded substring presence."""
+
+    def test_ssh_matches_home_ssh(self):
+        assert substring_match("/Users/alice/.ssh/id_rsa", [".ssh"]) is True
+
+    def test_ssh_matches_etc_skel_ssh(self):
+        assert substring_match("/etc/skel/.ssh/config", [".ssh"]) is True
+
+    def test_ssh_does_not_match_nosshhere(self):
+        assert substring_match("/tmp/nosshhere", [".ssh"]) is False
+
+    def test_ssh_does_not_match_partial_name(self):
+        assert substring_match("/tmp/my.sshstuff/file", [".ssh"]) is False
+
+    def test_env_matches_dotenv(self):
+        assert substring_match("/home/user/project/.env", [".env"]) is True
+
+    def test_env_does_not_match_env_in_word(self):
+        assert substring_match("/home/user/.environment/cfg", [".env"]) is False
+
+    def test_nested_pattern(self):
+        assert substring_match("/home/user/.config/gh/token", [".config/gh"]) is True
+
+    def test_multiple_patterns(self):
+        assert substring_match("/home/user/.aws/credentials", [".ssh", ".aws"]) is True
+
+    def test_no_patterns_returns_false(self):
+        assert substring_match("/any/path", []) is False
+
+    def test_exact_match(self):
+        assert substring_match(".ssh", [".ssh"]) is True
+
+    def test_tilde_expanded(self):
+        home = os.path.expanduser("~")
+        assert substring_match(f"{home}/.ssh/key", [".ssh"]) is True
+
+
+class TestMergeDeniedPaths:
+    """merge_denied_paths combines DEFAULT_DENIED_PATHS with extras."""
+
+    def test_no_extras(self):
+        result = merge_denied_paths()
+        assert result == list(DEFAULT_DENIED_PATHS)
+
+    def test_empty_extras(self):
+        result = merge_denied_paths([])
+        assert result == list(DEFAULT_DENIED_PATHS)
+
+    def test_adds_new_entries(self):
+        result = merge_denied_paths(["/secret/vault"])
+        assert "/secret/vault" in result
+        assert len(result) == len(DEFAULT_DENIED_PATHS) + 1
+
+    def test_deduplicates(self):
+        result = merge_denied_paths([".ssh", "/new"])
+        assert result.count(".ssh") == 1
+        assert "/new" in result
+
+    def test_preserves_default_order(self):
+        result = merge_denied_paths(["/extra"])
+        for i, p in enumerate(DEFAULT_DENIED_PATHS):
+            assert result[i] == p
