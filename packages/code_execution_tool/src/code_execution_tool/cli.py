@@ -1,8 +1,10 @@
 """CLI interface for sandboxed code execution."""
 
+import json
 import os
 import sys
 import tempfile
+from pathlib import Path
 from typing import Annotated, Any
 
 import typer
@@ -10,6 +12,7 @@ import typer
 from cli_common import format_error, format_result
 from code_execution_tool.errors import SandboxError
 from code_execution_tool.models import SandboxPolicy, SandboxTier
+from code_execution_tool.profile import install_default_profile, load_profile
 from code_execution_tool.service import check_availability, execute_sandboxed
 
 app = typer.Typer(add_completion=False)
@@ -75,6 +78,14 @@ def run_cli(
     max_output: Annotated[
         int | None, typer.Option(help="Max output bytes per stream.")
     ] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option(help="Path to a profile JSON file merged on top of defaults."),
+    ] = None,
+    fail_if_unavailable: Annotated[
+        bool | None,
+        typer.Option(help="Hard-fail if the requested tier is unavailable."),
+    ] = None,
 ) -> None:
     """Execute code in a sandbox."""
     defaults = _resolve_defaults()
@@ -121,7 +132,7 @@ def run_cli(
         raise typer.Exit(1)
 
     # Build policy
-    policy = SandboxPolicy(
+    policy_kwargs: dict[str, Any] = dict(
         tier=sandbox_tier,
         timeout=effective_timeout,
         allow_network=effective_allow_network,
@@ -132,6 +143,9 @@ def run_cli(
         write_paths=writable_path or [],
         read_paths=readable_path or [],
     )
+    if fail_if_unavailable is not None:
+        policy_kwargs["fail_if_unavailable"] = fail_if_unavailable
+    policy = SandboxPolicy(**policy_kwargs)
 
     # Execute
     try:
@@ -173,10 +187,71 @@ def _resolve_command(
 
 
 @app.command("check")
-def check_cli() -> None:
-    """Check sandbox availability on this system."""
+def check_cli(
+    profile: Annotated[
+        str | None,
+        typer.Option(help="Path to a profile JSON file to validate."),
+    ] = None,
+) -> None:
+    """Check sandbox availability, and optionally validate+print a profile."""
     availability = check_availability()
     typer.echo(format_result(availability))
+    if profile is not None:
+        try:
+            policy = load_profile(
+                Path.cwd(),
+                explicit_path=Path(profile),
+                install_default=False,
+            )
+        except SandboxError as exc:
+            typer.echo(format_error(exc))
+            raise typer.Exit(1)
+        typer.echo(json.dumps(policy.model_dump(mode="json"), indent=2, sort_keys=True))
+
+
+@app.command("print-policy")
+def print_policy_cli(
+    profile: Annotated[
+        str | None,
+        typer.Option(help="Path to a profile JSON file to include in the merge."),
+    ] = None,
+) -> None:
+    """Print the effective merged policy as JSON."""
+    try:
+        policy = load_profile(
+            Path.cwd(),
+            explicit_path=Path(profile) if profile else None,
+            install_default=False,
+        )
+    except SandboxError as exc:
+        typer.echo(format_error(exc))
+        raise typer.Exit(1)
+    typer.echo(json.dumps(policy.model_dump(mode="json"), indent=2, sort_keys=True))
+
+
+@app.command("init")
+def init_cli(
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Overwrite an existing user profile."),
+    ] = False,
+) -> None:
+    """Install the bundled default profile to ~/.config/sandbox-env/profile.json."""
+    try:
+        target, wrote = install_default_profile(force=force)
+    except OSError as exc:
+        error = SandboxError(
+            code="INTERNAL_ERROR",
+            message=f"Failed to install default profile: {exc}",
+        )
+        typer.echo(format_error(error))
+        raise typer.Exit(1)
+    if wrote:
+        typer.echo(f"installed default profile at {target}")
+    else:
+        typer.echo(
+            f"profile already exists at {target} (use --force to overwrite)"
+        )
 
 
 if __name__ == "__main__":

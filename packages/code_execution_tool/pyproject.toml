@@ -21,3 +21,4 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/code_execution_tool"]
+include = ["src/code_execution_tool/resources/*.json"]

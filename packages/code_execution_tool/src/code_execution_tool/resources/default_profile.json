@@ -1,0 +1,14 @@
+{
+  "name": "default",
+  "tier": "os",
+  "fail_if_unavailable": false,
+  "timeout": 600,
+  "write_paths": ["./", "/tmp", "/private/tmp", "/var/folders"],
+  "read_paths": ["/usr", "/opt/homebrew", "/System", "/Library", "/private/etc", "~"],
+  "deny_read_paths": [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", ".hermes/.env", ".env"],
+  "allow_network": false,
+  "allowed_domains": [],
+  "excluded_commands": [],
+  "content_scan_mode": "warn",
+  "content_scan_allowlist": []
+}
