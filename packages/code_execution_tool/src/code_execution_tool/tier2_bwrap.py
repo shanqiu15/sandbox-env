@@ -77,9 +77,12 @@ def build_bwrap_command(
     args.extend(["--dev", "/dev"])
     args.extend(["--proc", "/proc"])
 
-    # Network isolation
+    # Network isolation. When domain filtering is requested we MUST keep
+    # loopback reachable so the child can talk to the host proxy, so we
+    # drop --unshare-net whenever allowed_domains is non-empty.
     if not policy.allow_network and supports_unshare_net:
-        args.append("--unshare-net")
+        if not policy.allowed_domains:
+            args.append("--unshare-net")
 
     # Process management
     args.append("--die-with-parent")

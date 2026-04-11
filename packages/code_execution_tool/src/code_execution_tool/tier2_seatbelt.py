@@ -126,9 +126,19 @@ def build_seatbelt_policy(
 
     # Network
     if policy.allow_network:
-        policy_lines.append("(allow network-outbound)")
-        policy_lines.append("(allow network-inbound)")
-        policy_lines.append("(allow system-socket)")
+        if policy.allowed_domains:
+            # Domain filtering: only allow reaching the localhost proxy.
+            policy_lines.append(
+                '(allow network-outbound (remote ip "localhost:*"))'
+            )
+            policy_lines.append(
+                '(allow network-outbound (remote unix-socket))'
+            )
+            policy_lines.append("(allow system-socket)")
+        else:
+            policy_lines.append("(allow network-outbound)")
+            policy_lines.append("(allow network-inbound)")
+            policy_lines.append("(allow system-socket)")
 
     policy_str = SEATBELT_BASE_POLICY
 

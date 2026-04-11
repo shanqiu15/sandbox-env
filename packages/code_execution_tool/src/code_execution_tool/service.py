@@ -18,6 +18,7 @@ from code_execution_tool.models import (
     SandboxType,
 )
 from code_execution_tool.path_security import resolve_policy_paths, validate_write_path
+from code_execution_tool.proxy import FilteringProxy, start_proxy
 from code_execution_tool.tier2_seatbelt import (
     SEATBELT_EXECUTABLE,
     build_seatbelt_command,
@@ -205,6 +206,18 @@ def execute_sandboxed(
     # Create temp directory
     tmpdir = tempfile.mkdtemp(prefix="sandbox-")
 
+    # Start filtering proxy if domain allow-list is configured. The proxy
+    # lives on the host for the lifetime of the child process.
+    proxy: FilteringProxy | None = None
+    if policy.allow_network and policy.allowed_domains:
+        proxy = start_proxy(policy.allowed_domains)
+    elif policy.allow_network and not policy.allowed_domains:
+        print(
+            "Warning: allow_network=true with empty allowed_domains — "
+            "network is wide open (no domain filtering)",
+            file=sys.stderr,
+        )
+
     try:
         # Build wrapped command
         if sandbox_type == SandboxType.SEATBELT:
@@ -222,9 +235,15 @@ def execute_sandboxed(
             wrapped_cmd = build_docker_command(
                 command, policy, workspace,
                 docker_path=docker_status.path,
+                proxy_address=proxy.address if proxy is not None else None,
             )
         else:
             wrapped_cmd = command
+
+        # Build child environment: inherit parent env and inject proxy vars.
+        child_env = os.environ.copy()
+        if proxy is not None:
+            child_env.update(proxy.env)
 
         # Execute with Tier 1 limits
         timed_out = False
@@ -239,6 +258,7 @@ def execute_sandboxed(
                 text=True,
                 timeout=policy.timeout,
                 cwd=workspace,
+                env=child_env,
             )
             stdout = result.stdout
             stderr = result.stderr
@@ -266,6 +286,8 @@ def execute_sandboxed(
             sandbox_type=sandbox_type,
         )
     finally:
+        if proxy is not None:
+            proxy.stop()
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
