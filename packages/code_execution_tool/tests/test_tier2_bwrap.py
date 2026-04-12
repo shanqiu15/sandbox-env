@@ -220,6 +220,34 @@ class TestBuildBwrapCommand:
         resolved = os.path.realpath("/extra/data")
         assert any(src == resolved and dst == resolved for _, src, dst in binds)
 
+    def test_deny_read_paths_absolute_tmpfs(self):
+        policy = SandboxPolicy(deny_read_paths=["/tmp/fake_secret_dir"])
+        cmd = build_bwrap_command(
+            ["echo"], policy, "/work", "/tmp/sb",
+            "/usr/bin/bwrap", True,
+        )
+        tmpfs_targets = [
+            cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "--tmpfs"
+        ]
+        assert "/tmp/fake_secret_dir" in tmpfs_targets
+
+    def test_deny_read_paths_substring_expansion(self, tmp_path, monkeypatch):
+        fake_home = tmp_path / "carol"
+        (fake_home / ".ssh").mkdir(parents=True)
+        monkeypatch.setattr(
+            "code_execution_tool.path_security.SUBSTRING_SEARCH_ROOTS",
+            (str(tmp_path / "*"),),
+        )
+        policy = SandboxPolicy(deny_read_paths=[".ssh"])
+        cmd = build_bwrap_command(
+            ["echo"], policy, "/work", "/tmp/sb",
+            "/usr/bin/bwrap", True,
+        )
+        tmpfs_targets = [
+            cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "--tmpfs"
+        ]
+        assert str(fake_home / ".ssh") in tmpfs_targets
+
     def test_full_command_structure(self):
         """Full command has expected structure."""
         cmd = build_bwrap_command(

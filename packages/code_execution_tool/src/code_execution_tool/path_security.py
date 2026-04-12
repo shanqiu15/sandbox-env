@@ -1,9 +1,20 @@
 """Path security: canonicalization, denied-path checks, symlink resolution."""
 
+import glob
 import os
 from pathlib import Path
 
 from code_execution_tool.models import SandboxPolicy
+
+SUBSTRING_SEARCH_ROOTS: tuple[str, ...] = (
+    "/Users/*",
+    "/home/*",
+    "/root",
+    "/var/root",
+    "/etc",
+    "/private/etc",
+    "/opt",
+)
 
 def _real(p: str) -> str:
     return os.path.realpath(os.path.expanduser(p))
@@ -32,6 +43,85 @@ WRITE_DENIED_PREFIXES: list[str] = [
     _real("~/.docker") + os.sep,
     _real("/etc/sudoers.d") + os.sep,
 ]
+
+DEFAULT_DENIED_PATHS: tuple[str, ...] = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".pgpass",
+    ".config/gh",
+    ".hermes/.env",
+    ".env",
+)
+
+
+def substring_match(path: str, patterns: list[str]) -> bool:
+    """Check if path contains any pattern as a path segment substring.
+
+    A pattern matches when it appears in the normalized absolute path
+    bounded by path separators (or string boundaries). For example,
+    '.ssh' matches '/Users/alice/.ssh/id_rsa' but not '/tmp/nosshhere'.
+    """
+    normalized = os.path.normpath(os.path.expanduser(path))
+    for pattern in patterns:
+        token = os.path.normpath(pattern)
+        if os.sep + token + os.sep in normalized:
+            return True
+        if normalized.endswith(os.sep + token):
+            return True
+        if normalized == token:
+            return True
+    return False
+
+
+def merge_denied_paths(extra_denied_paths: list[str] | None = None) -> list[str]:
+    """Return DEFAULT_DENIED_PATHS merged with extra_denied_paths (deduped)."""
+    combined = list(DEFAULT_DENIED_PATHS)
+    if extra_denied_paths:
+        seen = set(combined)
+        for p in extra_denied_paths:
+            if p not in seen:
+                combined.append(p)
+                seen.add(p)
+    return combined
+
+
+def expand_read_pattern(pattern: str) -> list[str]:
+    """Expand a deny_read_paths / allow_read_paths entry to absolute paths.
+
+    - Absolute or ~-prefixed path: returned as a single normalized entry.
+    - Substring token (e.g. '.ssh'): globbed against SUBSTRING_SEARCH_ROOTS.
+    """
+    if not pattern:
+        return []
+    expanded = os.path.expanduser(pattern)
+    if os.path.isabs(expanded):
+        return [os.path.normpath(expanded)]
+
+    matches: list[str] = []
+    seen: set[str] = set()
+    for root in SUBSTRING_SEARCH_ROOTS:
+        for hit in glob.glob(os.path.join(root, pattern)):
+            normalized = os.path.normpath(hit)
+            if normalized not in seen:
+                seen.add(normalized)
+                matches.append(normalized)
+    return matches
+
+
+def expand_read_patterns(patterns: list[str]) -> list[str]:
+    """Expand a list of deny/allow read patterns, deduped in input order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for pattern in patterns:
+        for match in expand_read_pattern(pattern):
+            if match not in seen:
+                seen.add(match)
+                out.append(match)
+    return out
 
 
 def validate_write_path(path: str) -> str | None:

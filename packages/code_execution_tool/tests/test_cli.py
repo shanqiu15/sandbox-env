@@ -80,32 +80,37 @@ class TestResolveCommand:
     def test_file_mode(self, tmp_path):
         script = tmp_path / "test.py"
         script.write_text("print('hello')")
-        cmd = _resolve_command(str(script), None, "python")
+        cmd, stdin_content = _resolve_command(str(script), None, "python")
         assert cmd[0] == "python3"
         assert cmd[1] == os.path.realpath(str(script))
+        assert stdin_content is None
 
     def test_file_mode_bash(self, tmp_path):
         script = tmp_path / "test.sh"
         script.write_text("echo hello")
-        cmd = _resolve_command(str(script), None, "bash")
+        cmd, stdin_content = _resolve_command(str(script), None, "bash")
         assert cmd[0] == "bash"
+        assert stdin_content is None
 
     def test_command_mode(self):
-        cmd = _resolve_command(None, "echo hello", "python")
+        cmd, stdin_content = _resolve_command(None, "echo hello", "python")
         assert cmd == ["bash", "-c", "echo hello"]
+        assert stdin_content is None
 
     def test_command_mode_ignores_language(self):
         """--command always wraps in bash -c regardless of language."""
-        cmd = _resolve_command(None, "echo hello", "bash")
+        cmd, stdin_content = _resolve_command(None, "echo hello", "bash")
         assert cmd == ["bash", "-c", "echo hello"]
+        assert stdin_content is None
 
     def test_stdin_mode(self):
         """When no file or command, reads from stdin."""
         with patch("code_execution_tool.cli.sys") as mock_sys:
             mock_sys.stdin.read.return_value = "print('hi')"
-            cmd = _resolve_command(None, None, "python")
+            cmd, stdin_content = _resolve_command(None, None, "python")
         assert cmd[0] == "python3"
         assert os.path.isfile(cmd[1])
+        assert stdin_content == "print('hi')"
         # Clean up temp file
         os.unlink(cmd[1])
 

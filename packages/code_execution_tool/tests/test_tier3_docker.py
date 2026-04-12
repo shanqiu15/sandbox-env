@@ -198,6 +198,23 @@ class TestBuildDockerCommand:
         idx = cmd.index("-w")
         assert cmd[idx + 1] == "/workspace"
 
+    def test_deny_read_paths_absolute_tmpfs(self):
+        cmd = self._default_cmd(deny_read_paths=["/tmp/fake_secret_dir"])
+        tmpfs_args = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "--tmpfs"]
+        assert any(arg.startswith("/tmp/fake_secret_dir:") for arg in tmpfs_args)
+
+    def test_deny_read_paths_substring_expansion(self, tmp_path, monkeypatch):
+        fake_home = tmp_path / "dave"
+        (fake_home / ".ssh").mkdir(parents=True)
+        monkeypatch.setattr(
+            "code_execution_tool.path_security.SUBSTRING_SEARCH_ROOTS",
+            (str(tmp_path / "*"),),
+        )
+        cmd = self._default_cmd(deny_read_paths=[".ssh"])
+        tmpfs_args = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "--tmpfs"]
+        target = str(fake_home / ".ssh")
+        assert any(arg.startswith(f"{target}:") for arg in tmpfs_args)
+
     def test_tmpfs_mounts(self):
         cmd = self._default_cmd()
         tmpfs_args = [cmd[i + 1] for i in range(len(cmd)) if cmd[i] == "--tmpfs"]
