@@ -8,6 +8,12 @@ import sys
 import tempfile
 
 from code_execution_tool.content_scanner import scan_text
+from code_execution_tool.denial_parser import (
+    append_denial_log,
+    build_suggested_patch,
+    log_observed_denials,
+    parse_denials,
+)
 from code_execution_tool.errors import SandboxError
 from code_execution_tool.models import (
     BwrapStatus,
@@ -330,8 +336,32 @@ def execute_sandboxed(
         if proxy is not None:
             warnings.extend(f.to_dict() for f in proxy.findings)
 
+        denials: list[dict] = []
+        suggested_patch: dict = {}
+        success = (exit_code == 0 and not timed_out)
+        if not success:
+            denials = parse_denials(sandbox_type, stderr, exit_code)
+            if denials:
+                suggested_patch = build_suggested_patch(denials)
+        else:
+            observed = parse_denials(sandbox_type, stderr, exit_code)
+            if observed:
+                log_observed_denials(observed)
+                append_denial_log(
+                    observed,
+                    sandbox_type=sandbox_type.value,
+                    fatal=False,
+                )
+
+        if denials:
+            append_denial_log(
+                denials,
+                sandbox_type=sandbox_type.value,
+                fatal=True,
+            )
+
         return SandboxResult(
-            success=(exit_code == 0 and not timed_out),
+            success=success,
             stdout=stdout,
             stderr=stderr,
             exit_code=exit_code,
@@ -339,6 +369,8 @@ def execute_sandboxed(
             truncated=truncated,
             sandbox_type=sandbox_type,
             warnings=warnings,
+            denials=denials,
+            suggested_profile_patch=suggested_patch,
         )
     finally:
         if proxy is not None:
