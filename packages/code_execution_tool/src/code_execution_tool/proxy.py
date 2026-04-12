@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlsplit
 
+from code_execution_tool.content_scanner import Finding, scan_text
 from code_execution_tool.network_policy import DomainMatcher, compile_allowed_domains
 
 _BUFFER = 65536
@@ -34,10 +35,14 @@ class FilteringProxy:
     matcher: DomainMatcher
     host: str = "127.0.0.1"
     port: int = 0
+    scan_mode: str = "warn"  # "off" | "warn" | "block"
+    scan_allowlist: list[str] = field(default_factory=list)
     _server: Optional[socket.socket] = None
     _thread: Optional[threading.Thread] = None
     _stop_flag: threading.Event = field(default_factory=threading.Event)
     blocked_hosts: list[str] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    _findings_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def start(self) -> None:
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -83,6 +88,20 @@ class FilteringProxy:
             "NO_PROXY": "localhost,127.0.0.1",
             "no_proxy": "localhost,127.0.0.1",
         }
+
+    def _scan_and_maybe_block(self, text: str, *, origin: str) -> bool:
+        """Run the content scanner; record findings; return True if this
+        request should be blocked (scan_mode='block' and verdict='dangerous').
+        """
+        if self.scan_mode == "off":
+            return False
+        result = scan_text(text, origin=origin, allowlist=self.scan_allowlist)
+        if result.findings:
+            with self._findings_lock:
+                self.findings.extend(result.findings)
+        if self.scan_mode == "block" and result.verdict == "dangerous":
+            return True
+        return False
 
     # --- internals ---
 
@@ -150,6 +169,18 @@ class FilteringProxy:
             )
             return
 
+        if self._scan_and_maybe_block(
+            f"CONNECT {host}:{port}", origin=f"proxy:{host}"
+        ):
+            self.blocked_hosts.append(host)
+            _send(
+                client,
+                b"HTTP/1.1 403 Forbidden\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n",
+            )
+            return
+
         try:
             upstream = socket.create_connection((host, port), timeout=_CONNECT_TIMEOUT)
         except OSError:
@@ -173,6 +204,18 @@ class FilteringProxy:
             # Fall back to the Host: header.
             host = _extract_host_header(rest) or ""
         if not self.matcher.match(host):
+            self.blocked_hosts.append(host)
+            _send(
+                client,
+                b"HTTP/1.1 403 Forbidden\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n",
+            )
+            return
+
+        # Scan the HTTP request line + headers + up to 64KiB of body.
+        scan_blob = header_buf.decode("iso-8859-1", errors="replace")
+        if self._scan_and_maybe_block(scan_blob, origin=f"proxy:{host}"):
             self.blocked_hosts.append(host)
             _send(
                 client,
@@ -268,9 +311,18 @@ def _extract_host_header(header_block: bytes) -> str | None:
     return None
 
 
-def start_proxy(allowed_domains: list[str]) -> FilteringProxy:
+def start_proxy(
+    allowed_domains: list[str],
+    *,
+    scan_mode: str = "warn",
+    scan_allowlist: list[str] | None = None,
+) -> FilteringProxy:
     """Convenience: compile matcher and start a proxy."""
     matcher = compile_allowed_domains(allowed_domains)
-    proxy = FilteringProxy(matcher=matcher)
+    proxy = FilteringProxy(
+        matcher=matcher,
+        scan_mode=scan_mode,
+        scan_allowlist=list(scan_allowlist or []),
+    )
     proxy.start()
     return proxy

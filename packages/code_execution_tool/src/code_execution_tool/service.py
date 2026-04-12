@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 
+from code_execution_tool.content_scanner import scan_text
 from code_execution_tool.errors import SandboxError
 from code_execution_tool.models import (
     BwrapStatus,
@@ -179,6 +180,27 @@ def execute_sandboxed(
     if _command_matches_excluded(command, policy.excluded_commands):
         return _run_unsandboxed(command, policy, workspace)
 
+    # Content scanner: screen the joined argv (and stdin if present) before
+    # spawning. In 'block' mode, a 'dangerous' verdict raises CONTENT_BLOCKED.
+    pre_spawn_findings: list[dict] = []
+    if policy.content_scan_mode != "off":
+        argv_scan = scan_text(
+            " ".join(command),
+            origin="argv",
+            allowlist=policy.content_scan_allowlist,
+        )
+        pre_spawn_findings.extend(f.to_dict() for f in argv_scan.findings)
+        if policy.content_scan_mode == "block" and argv_scan.verdict == "dangerous":
+            raise SandboxError(
+                code="CONTENT_BLOCKED",
+                message="command blocked by content scanner",
+                details={
+                    "origin": "argv",
+                    "verdict": argv_scan.verdict,
+                    "findings": [f.to_dict() for f in argv_scan.findings],
+                },
+            )
+
     # Resolve and validate paths
     policy = resolve_policy_paths(policy, workspace)
 
@@ -210,7 +232,11 @@ def execute_sandboxed(
     # lives on the host for the lifetime of the child process.
     proxy: FilteringProxy | None = None
     if policy.allow_network and policy.allowed_domains:
-        proxy = start_proxy(policy.allowed_domains)
+        proxy = start_proxy(
+            policy.allowed_domains,
+            scan_mode=policy.content_scan_mode,
+            scan_allowlist=policy.content_scan_allowlist,
+        )
     elif policy.allow_network and not policy.allowed_domains:
         print(
             "Warning: allow_network=true with empty allowed_domains — "
@@ -276,6 +302,10 @@ def execute_sandboxed(
         stderr, stderr_truncated = _truncate(stderr, policy.max_output_bytes)
         truncated = stdout_truncated or stderr_truncated
 
+        warnings: list[dict] = list(pre_spawn_findings)
+        if proxy is not None:
+            warnings.extend(f.to_dict() for f in proxy.findings)
+
         return SandboxResult(
             success=(exit_code == 0 and not timed_out),
             stdout=stdout,
@@ -284,6 +314,7 @@ def execute_sandboxed(
             timed_out=timed_out,
             truncated=truncated,
             sandbox_type=sandbox_type,
+            warnings=warnings,
         )
     finally:
         if proxy is not None:
