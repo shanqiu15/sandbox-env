@@ -159,6 +159,41 @@ def _run_unsandboxed(
     )
 
 
+def build_wrapped_command(
+    command: list[str],
+    policy: SandboxPolicy,
+    workspace: str,
+    tmpdir: str,
+    sandbox_type: SandboxType,
+    *,
+    proxy: FilteringProxy | None = None,
+) -> list[str]:
+    """Assemble the tier-specific wrapped argv for a resolved policy.
+
+    Callers are responsible for path resolution, tier selection, tmpdir
+    lifetime, and proxy lifetime. This function only translates the
+    already-validated policy into a concrete subprocess argv.
+    """
+    if sandbox_type == SandboxType.SEATBELT:
+        policy_str, params = build_seatbelt_policy(policy, workspace, tmpdir)
+        return build_seatbelt_command(command, policy_str, params)
+    if sandbox_type == SandboxType.BWRAP:
+        bwrap_status = check_bwrap()
+        return build_bwrap_command(
+            command, policy, workspace, tmpdir,
+            bwrap_path=bwrap_status.path,
+            supports_unshare_net=bwrap_status.supports_unshare_net,
+        )
+    if sandbox_type == SandboxType.DOCKER:
+        docker_status = check_docker()
+        return build_docker_command(
+            command, policy, workspace,
+            docker_path=docker_status.path,
+            proxy_address=proxy.address if proxy is not None else None,
+        )
+    return command
+
+
 def execute_sandboxed(
     command: list[str],
     policy: SandboxPolicy,
@@ -251,26 +286,9 @@ def execute_sandboxed(
         )
 
     try:
-        # Build wrapped command
-        if sandbox_type == SandboxType.SEATBELT:
-            policy_str, params = build_seatbelt_policy(policy, workspace, tmpdir)
-            wrapped_cmd = build_seatbelt_command(command, policy_str, params)
-        elif sandbox_type == SandboxType.BWRAP:
-            bwrap_status = check_bwrap()
-            wrapped_cmd = build_bwrap_command(
-                command, policy, workspace, tmpdir,
-                bwrap_path=bwrap_status.path,
-                supports_unshare_net=bwrap_status.supports_unshare_net,
-            )
-        elif sandbox_type == SandboxType.DOCKER:
-            docker_status = check_docker()
-            wrapped_cmd = build_docker_command(
-                command, policy, workspace,
-                docker_path=docker_status.path,
-                proxy_address=proxy.address if proxy is not None else None,
-            )
-        else:
-            wrapped_cmd = command
+        wrapped_cmd = build_wrapped_command(
+            command, policy, workspace, tmpdir, sandbox_type, proxy=proxy,
+        )
 
         # Build child environment: inherit parent env and inject proxy vars.
         child_env = os.environ.copy()

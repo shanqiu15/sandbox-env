@@ -15,6 +15,7 @@ from code_execution_tool.models import SandboxPolicy, SandboxTier
 from code_execution_tool.path_security import expand_read_patterns
 from code_execution_tool.profile import install_default_profile, load_profile
 from code_execution_tool.service import check_availability, execute_sandboxed
+from code_execution_tool.wrap import execute_wrapped
 
 app = typer.Typer(add_completion=False)
 
@@ -291,6 +292,80 @@ def init_cli(
         typer.echo(
             f"profile already exists at {target} (use --force to overwrite)"
         )
+
+
+@app.command(
+    "wrap",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def wrap_cli(
+    ctx: typer.Context,
+    profile: Annotated[
+        str | None,
+        typer.Option(help="Path to a profile JSON file merged on top of defaults."),
+    ] = None,
+    tier: Annotated[
+        str | None,
+        typer.Option(help="Sandbox tier: process, os, or docker."),
+    ] = None,
+    workspace: Annotated[
+        str | None, typer.Option(help="Working directory for execution.")
+    ] = None,
+    fail_if_unavailable: Annotated[
+        bool | None,
+        typer.Option(help="Hard-fail if the requested tier is unavailable."),
+    ] = None,
+) -> None:
+    """Run a long-lived command in the sandbox, streaming stdio passthrough.
+
+    Usage: code-exec wrap [--profile PATH] [--tier TIER] -- <cmd> [args...]
+    """
+    command = list(ctx.args)
+    if not command:
+        error = SandboxError(
+            code="INVALID_INPUT",
+            message="wrap requires a command after '--', e.g. code-exec wrap -- bash",
+        )
+        typer.echo(format_error(error), err=True)
+        raise typer.Exit(1)
+
+    defaults = _resolve_defaults()
+    effective_tier = tier if tier is not None else defaults["tier"]
+    effective_workspace = workspace if workspace is not None else defaults["workspace"]
+
+    try:
+        sandbox_tier = SandboxTier(effective_tier)
+    except ValueError:
+        error = SandboxError(
+            code="INVALID_INPUT",
+            message=f"Invalid tier: {effective_tier!r}. Must be one of: process, os, docker",
+        )
+        typer.echo(format_error(error), err=True)
+        raise typer.Exit(1)
+
+    try:
+        base_policy = load_profile(
+            Path.cwd(),
+            explicit_path=Path(profile) if profile else None,
+        )
+    except SandboxError as exc:
+        typer.echo(format_error(exc), err=True)
+        raise typer.Exit(1)
+
+    policy_kwargs: dict[str, Any] = base_policy.model_dump()
+    policy_kwargs["tier"] = sandbox_tier
+    if fail_if_unavailable is not None:
+        policy_kwargs["fail_if_unavailable"] = fail_if_unavailable
+    elif defaults["fail_if_unavailable"]:
+        policy_kwargs["fail_if_unavailable"] = True
+    policy = SandboxPolicy(**policy_kwargs)
+
+    try:
+        exit_code = execute_wrapped(command, policy, effective_workspace)
+    except SandboxError as exc:
+        typer.echo(format_error(exc), err=True)
+        raise typer.Exit(1)
+    raise typer.Exit(exit_code)
 
 
 if __name__ == "__main__":
