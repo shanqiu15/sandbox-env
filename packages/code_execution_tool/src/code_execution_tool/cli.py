@@ -129,7 +129,7 @@ def run_cli(
 
     # Resolve command
     try:
-        cmd = _resolve_command(file, command, language)
+        cmd, stdin_content = _resolve_command(file, command, language)
     except SandboxError as exc:
         typer.echo(format_error(exc))
         raise typer.Exit(1)
@@ -175,7 +175,9 @@ def run_cli(
 
     # Execute
     try:
-        result = execute_sandboxed(cmd, policy, effective_workspace)
+        result = execute_sandboxed(
+            cmd, policy, effective_workspace, stdin_content=stdin_content
+        )
         typer.echo(format_result(result))
     except SandboxError as exc:
         typer.echo(format_error(exc))
@@ -186,14 +188,16 @@ def _resolve_command(
     file: str | None,
     command: str | None,
     language: str,
-) -> list[str]:
-    """Resolve input mode to a command list."""
+) -> tuple[list[str], str | None]:
+    """Resolve input mode to (argv, stdin_content) — the latter is the raw
+    text piped on stdin (if any) so callers can scan it before spawning.
+    """
     interpreter = {"python": "python3", "bash": "bash"}[language]
 
     if file:
-        return [interpreter, os.path.realpath(file)]
+        return [interpreter, os.path.realpath(file)], None
     elif command:
-        return ["bash", "-c", command]
+        return ["bash", "-c", command], None
     else:
         # Read from stdin
         code = sys.stdin.read()
@@ -209,7 +213,7 @@ def _resolve_command(
         )
         tmp.write(code)
         tmp.close()
-        return [interpreter, tmp.name]
+        return [interpreter, tmp.name], code
 
 
 @app.command("check")

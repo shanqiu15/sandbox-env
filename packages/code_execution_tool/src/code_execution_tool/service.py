@@ -163,6 +163,8 @@ def execute_sandboxed(
     command: list[str],
     policy: SandboxPolicy,
     workspace: str,
+    *,
+    stdin_content: str | None = None,
 ) -> SandboxResult:
     """Execute a command inside a sandbox.
 
@@ -180,26 +182,30 @@ def execute_sandboxed(
     if _command_matches_excluded(command, policy.excluded_commands):
         return _run_unsandboxed(command, policy, workspace)
 
-    # Content scanner: screen the joined argv (and stdin if present) before
+    # Content scanner: screen the joined argv and any stdin content before
     # spawning. In 'block' mode, a 'dangerous' verdict raises CONTENT_BLOCKED.
     pre_spawn_findings: list[dict] = []
     if policy.content_scan_mode != "off":
-        argv_scan = scan_text(
-            " ".join(command),
-            origin="argv",
-            allowlist=policy.content_scan_allowlist,
-        )
-        pre_spawn_findings.extend(f.to_dict() for f in argv_scan.findings)
-        if policy.content_scan_mode == "block" and argv_scan.verdict == "dangerous":
-            raise SandboxError(
-                code="CONTENT_BLOCKED",
-                message="command blocked by content scanner",
-                details={
-                    "origin": "argv",
-                    "verdict": argv_scan.verdict,
-                    "findings": [f.to_dict() for f in argv_scan.findings],
-                },
+        scan_inputs: list[tuple[str, str]] = [("argv", " ".join(command))]
+        if stdin_content:
+            scan_inputs.append(("stdin", stdin_content))
+        for origin, blob in scan_inputs:
+            result = scan_text(
+                blob,
+                origin=origin,
+                allowlist=policy.content_scan_allowlist,
             )
+            pre_spawn_findings.extend(f.to_dict() for f in result.findings)
+            if policy.content_scan_mode == "block" and result.verdict == "dangerous":
+                raise SandboxError(
+                    code="CONTENT_BLOCKED",
+                    message=f"{origin} blocked by content scanner",
+                    details={
+                        "origin": origin,
+                        "verdict": result.verdict,
+                        "findings": [f.to_dict() for f in result.findings],
+                    },
+                )
 
     # Resolve and validate paths
     policy = resolve_policy_paths(policy, workspace)
